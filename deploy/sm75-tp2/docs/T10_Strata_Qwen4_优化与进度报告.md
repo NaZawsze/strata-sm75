@@ -163,3 +163,23 @@ docker compose -f /data/t10llm/apps/strata-tp/compose/docker-compose.yaml up -d
    - GitHub：`https://github.com/NaZawsze/strata-sm75`（基于 `v0.2.31`，拆分为 `main` / `k8v4` / `k8v8` 分支；每个分支均提供 **成品镜像 Compose** 与 **基于官方 `0.2.31-cuda13` 的宿主机 `-v` 挂载 Compose**）；
    - Release：`v0.2.31-sm75` 提供 `62 MB` 预编译 `strata-split-2-sm75` 下载（`sha256: dfa6165d...`）；
    - Docker Hub：`nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v4`（及 `:latest`）与 `nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v8`。
+
+---
+
+## 七、 视觉模型 `Q8_0` 量化与部署注意事项
+
+
+1. **视觉模型专门改用了 `Q8_0` 量化（`mmproj-Q8_0.gguf`）**
+   * 上游默认使用的是 `mmproj-BF16.gguf`（`902.8 MB`）；我们在 `terminal/strata_control/qwen4_family.py` 与运行配置中改为了 **`mmproj-Q8_0.gguf`**（`606,397,568` bytes，`sha256: dbb08cede257decfac91c11d565ad3b233fb66551b357b2af25ee22812933019`），并通过 `vision_reader.py` 默认开启 CUDA GPU 加速。
+   * 实测效果：视觉塔 + 热身仅占 **`672 MiB` 显存**（省下约 ~300 MiB 宝贵显存），识图响应约 **`1.48 s`**（`blue_ok=true`, `circle_ok=true`）。
+   * **部署注意**：如果你手头只有上游的 `mmproj-BF16.gguf`，在 `500K K8V4` 模式下（GPU0 仅剩 ~100 MiB）切勿直接换回 BF16，否则极易显存不足；建议量化/替换为 `mmproj-Q8_0.gguf`，或在纯文本场景从配置里去掉 `"vision"` 与 `--vision`（还能额外腾出 `672 MiB` 显存给更高上下文/多槽位）。
+
+2. **全量专家常驻显存 + 锁主存 Embedding**
+   * 本方案设置 `FNX_EXPERT_RAM_GIB=off` 与 `FNX_ARENA=0`，让 256 个路由专家全部常驻双卡显存，仅将 `token_embd` 与 `per_layer_token_embd`（约 `12.1 GB`）锁定在主机 RAM，因此单/多路生成都能维持纯 GPU 满速，不会退化到 CPU 专家卸载慢速路径。
+
+3. **禁用 NCCL / P2P，固定走 `FNX_HOSTRING`**
+   * 在双卡 T10 上实测 NCCL 2.32.7 全路线均慢于 `host-ring`（约慢 2.7%～3.3%）且 `262K+vision` 下会 OOM，因此固定 `FNX_PEER=0` + `FNX_ONEHOP=2` 走锁页主机内存交换。
+
+4. **BIOS / 硬件与安全建议**
+   * 多卡建议在主板 BIOS 打开 **`Above 4G Decoding`**，尽量保证插槽链路工作在 `PCIe Gen3 x16` 与多通道内存以提升主机交换带宽。
+   * 本仓库默认配置保留了免密只读监控（`/#monitor` 与 `/metrics`），同时对话/配置/模型管理接口仍需 Bearer Key（默认内网占位 Key `sk-strata-t10-secret`；若服务暴露公网请务必修改并禁止无认证暴露 Docker API 端口）。
