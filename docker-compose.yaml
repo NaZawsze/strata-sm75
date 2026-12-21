@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B: K8V4 (K int8 + V q4_0) + 500K (524288) + GPU Q8 vision
+# Qwen4-35B-A3B K8V4 512K (524288 context, single-slot --batch 1)
 name: strata_qwen4_tp
 services:
   strata_qwen4_tp:
@@ -19,6 +19,7 @@ services:
     volumes:
       - ./models/UD-IQ4_XS:/models
       - ./data:/data
+      - ./deploy/sm75-tp2/config/strata-qwen4-k8v4-500k.json:/data/install/strata-qwen4-k8v4-500k.json:ro
     environment:
       MODEL_PATH: "/models"
       FAMILY: "qwen4-35b-a3b"
@@ -31,7 +32,7 @@ services:
       PARALLEL: "1"
       TUNE: "skip"
       PORT: "8080"
-      API_KEY: "sk-your-strata-api-key"
+      API_KEY: "sk-strata-t10-secret"
       STRATA_SPLIT_ENGINE: "on"
       FNX_PF_ROWS: "3072"
       FNX_PF_PASS: "2"

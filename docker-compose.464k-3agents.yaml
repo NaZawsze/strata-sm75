@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B: K8V4 + 464K KV pool (475136) + 1 main + 3 subagents (--batch 4)
+# Qwen4-35B-A3B K8V4 464K KV Pool (475136 context, 1 main + 3 subagents --batch 4)
 name: strata_qwen4_tp
 services:
   strata_qwen4_tp:
@@ -19,6 +19,7 @@ services:
     volumes:
       - ./models/UD-IQ4_XS:/models
       - ./data:/data
+      - ./deploy/sm75-tp2/config/strata-qwen4-k8v4-464k3agents.json:/data/install/strata-qwen4-k8v4-464k3agents.json:ro
     environment:
       MODEL_PATH: "/models"
       FAMILY: "qwen4-35b-a3b"
@@ -33,7 +34,7 @@ services:
       STRATA_ADMIT_MAX_WAIT_S: "25"
       TUNE: "skip"
       PORT: "8080"
-      API_KEY: "sk-your-strata-api-key"
+      API_KEY: "sk-strata-t10-secret"
       STRATA_SPLIT_ENGINE: "on"
       FNX_PF_ROWS: "3072"
       FNX_PF_PASS: "2"
