@@ -159,6 +159,10 @@ def vision_section(reader: Reader, base: dict) -> dict:
     out = dict(base)
     out["exe"] = str(reader.exe)
     out["gpu"] = reader.mode == "gpu"
+    # the q4_lite package's one strata-vision is the CUDA reader too: run it with --gpu (CPU kept as the fallback)
+    if not out["gpu"] and str(out.get("exe") or "").endswith("/strata-vision") and "q4_lite" in str(out.get("exe") or ""):
+        out["gpu"] = True
+        out["cpu_exe"] = str(reader.exe)
     if reader.mode == "gpu" and reader.cpu_exe:
         out["cpu_exe"] = str(reader.cpu_exe)
     else:

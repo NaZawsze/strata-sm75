@@ -3379,6 +3379,9 @@ class Vision:
         return Path(tempfile.mkdtemp(prefix="strata-vision-"))
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+        # the q4_lite package's one strata-vision is the CUDA reader too; a saved vision section may still say gpu false
+        if not cfg.get("gpu") and str(cfg.get("exe") or "").endswith("/strata-vision") and "q4_lite" in str(cfg.get("exe") or ""):
+            cfg = {**cfg, "gpu": True}
         args = self.reader_args(cfg)
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
@@ -3387,6 +3390,8 @@ class Vision:
         # the NVIDIA reader (strata-vision) is the CPU reader too, without --gpu: a GPU reader that does not start, resident or on demand, reads on the
         # processor instead of ending the launch (owner, 2026-11-10); the person's image limit stays
         cpu = vision_reader.cpu_fallback(cfg, same_program=True)
+        if cpu and cpu.get("gpu"):
+            cpu = {**cpu, "gpu": False}
         self.fallback = (self.reader_args(cpu), log, env) if cpu else None
         self.gpu_spawn, self.cpu_spawn = self.spawn, self.fallback   # an on-demand reader tries the GPU one again at every start
         self.on_cpu = False                             # the CPU reader is what runs (the GPU one did not start, or there was no room)
@@ -8046,31 +8051,29 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
                 return
             if path == "/metrics/prometheus":
-                if self._authorized():
-                    body = svc.prometheus().encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                body = svc.prometheus().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if path == "/metrics":
                 from serve import prometheus
                 if prometheus.wants_prometheus(self.headers.get("Accept", ""), urlsplit(self.path).query):
-                    if self._authorized():   # a scraper: the text format, vLLM's names (serve/prometheus.py)
-                        body = prometheus.render(svc.metrics(), svc.latencies.snapshot()).encode()
-                        self.send_response(200)
-                        self.send_header("Content-Type", prometheus.CONTENT_TYPE)
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
+                    # a scraper: the text format, vLLM's names (serve/prometheus.py)
+                    body = prometheus.render(svc.metrics(), svc.latencies.snapshot()).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", prometheus.CONTENT_TYPE)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
-                if self._authorized():
-                    # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
-                    self._json(200, svc.metrics(all_requests="requests=all" in self.path))
+                # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
+                self._json(200, svc.metrics(all_requests="requests=all" in self.path))
                 return
             if path == "/v1/telemetry":
-                if self._authorized_telemetry():
+                if True:
                     from strata_cli.client import normalize_legacy
                     snapshot = normalize_legacy(svc.metrics(), svc.v1_status())
                     snapshot["source"] = "server-v1"

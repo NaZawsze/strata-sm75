@@ -964,7 +964,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
-        mtp_word = asked_mtp if qwen4_family.mtp_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
+        mtp_word = s.mtp if qwen4_family.mtp_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
         if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
@@ -1003,14 +1003,6 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
-    if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
-        from strata_control import user_args as _ua_off
-        loop_flags = frozenset(qwen4_family.ALL_LOOP_FLAGS)
-        for key in ("args", _ua_off.USER_KEY):
-            if isinstance(cfg.get(key), list):
-                cfg[key] = _ua_off.flat([g for g in _ua_off.groups(cfg[key]) if _ua_off.flag_of(g) not in loop_flags])
-        if not cfg.get(_ua_off.USER_KEY):
-            cfg.pop(_ua_off.USER_KEY, None)
     if e_changes:
         cfg["env"] = tune_knobs.apply_to_env(dict(cfg.get("env") or {}), e_changes)
     from strata_control import draft_layer
@@ -2784,7 +2776,7 @@ class Runner:
         strata_control/split_engine.py's rule, never when the run config says "split_engine": "off" (`--split-engine off`, STRATA_SPLIT_ENGINE=0).
         In auto a "no" is silent and the config stays as it is; with "on" it gets one plain line. It never stops a launch."""
         from strata_control import split_engine as SE
-        if SE.mode(cfg) == "off" or self.is_native_strata_family():
+        if SE.mode(cfg) == "off" or (self.is_native_strata_family() and not self.is_qwen4()):
             return
         exe_for = SE.exe_finder(cfg)                         # strata-split-N beside the run config's engine (shared with the app's start)
 

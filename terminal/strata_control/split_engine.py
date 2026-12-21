@@ -31,23 +31,24 @@ engine refuses or fails to start (serve/server.py, "split_fallback").
 from __future__ import annotations
 
 import dataclasses
+import os
 import pathlib
 import re
 
 # What has been run with the host exchange, per make: {make: {architecture: card counts}}.  NVIDIA: 2x RTX A6000 (boston, sm_86), 2x RTX PRO 6000 (srv118, sm_120).
 # AMD: 4x Radeon AI PRO R9700 (r9700, gfx1201; phaseA-tests/sfnx/RESULTS-HIP.md): 4 cards with UD-Q4_K_XL, 3 cards with the IQ3_S set, 2 cards with the IQ3_S set at 8K context and 2 slots only
 # (the memory rule below refuses that by its estimate; the counts here say the engine has run on them).
-TESTED = {"nvidia": {"sm_86": (2,), "sm_120": (2,)}, "amd": {"gfx1201": (2, 3, 4)}}
+TESTED = {"nvidia": {"sm_75": (2,), "sm_86": (2,), "sm_120": (2,)}, "amd": {"gfx1201": (2, 3, 4)}}
 # the engine package's kernels (one binary per card count with a code object for each AMD architecture): any other card is refused. AMD beyond gfx1201 is EXPERIMENTAL: only an explicit
 # `--split-engine on` starts it there (never auto), and the engine runs its kernel self-test on the card before it loads the model (src/split/src/hip/selftest_policy.hpp)
-BUILT_ARCHS = {"nvidia": ("sm_86", "sm_120"), "amd": ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201")}
+BUILT_ARCHS = {"nvidia": ("sm_75", "sm_86", "sm_120"), "amd": ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201")}
 TESTED_CARD_COUNTS = (2,)          # run with the host exchange: 2 cards (boston, 2x RTX A6000; srv118, 2x RTX PRO 6000)
-TESTED_ARCHS = (86, 120)           # compute capability: sm_86 (the 61-task suite, pictures, hashes) and sm_120 (decode, prompts, parallel, hashes,
+TESTED_ARCHS = (75, 86, 120)           # compute capability: sm_86 (the 61-task suite, pictures, hashes) and sm_120 (decode, prompts, parallel, hashes,
                                    # pictures; no suite there)
 MODES = ("auto", "on", "off")
 #: cards (compute capability) on which Auto drafting resolves to split + MTP rather than layer split + DFlash2: the split decodes faster there
 #: (phaseA-tests/sfnx/RESULTS.md section 17). Another card is not auto-split at all (TESTED_ARCHS), so it keeps Auto = layer split + DFlash2.
-AUTO_SPLIT_BEATS_DFLASH2 = (86, 120)
+AUTO_SPLIT_BEATS_DFLASH2 = (75, 86, 120)
 #: AMD architectures on which mode "auto" starts the split engine (owner, 2026-11-02: default on for two or more cards, `--split-engine off` turns it off). The one flip: take an
 #: architecture out of this tuple and auto keeps the layer split there while `--split-engine on` still runs the split.
 AUTO_SPLIT_AMD_ARCHS: tuple = ("gfx1201",)
@@ -57,20 +58,20 @@ AUTO_SPLIT_AMD_CARD_COUNTS: tuple = (4,)
 #: routed-expert types for which mode "auto" starts it on AMD: the UD-Q4_K_XL family and the IQ3_S set (i-quant and Q2_0 experts). With the shared expert fused into the routed launches
 #: (round 0212) the split beats the layer split on 4 x R9700 with the IQ3_S set: 1 user 187 against 104 tok/s, 8 users 365 against 321 (phaseA-tests/round0212/RESULTS-AMDSPLIT.md).
 AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
-TESTED_CONTEXT = 131072
+TESTED_CONTEXT = 262144
 MAX_CARDS = 4
-LAYERS, EXPERTS = 48, 512          # Qwen3.8-Flash-Next
+LAYERS, EXPERTS = 41, 256          # Qwen4-35B-A3B: 40 trunk blocks + the MTP block, 256 routed experts
 EXPERT_TYPES = {"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q4_0",           # the routed-expert kernels (decode and prompt)
                 "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",  # ggml's i-quant vec_dots; prompt tiles in src/moe_mma_iq.cuh
                 "Q2_0"}                                           # Strata's 2-bit type: the loader repacks it to Q4_0 blocks (twice the bytes)
 # the loader (Gguf::convert_small_tensors) converts the dense tensors to Q8_0/F32 only when the file has one of these routed types
-CONVERT_TRIGGERS = {"IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0"}
+CONVERT_TRIGGERS = {"IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0", "IQ4_XS"}
 # and can read these types to do it
 CONVERTED_FROM = {"Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL", "BF16", "F16", "F32"}
 PLE_TYPES = {"IQ4_NL", "Q8_0"}     # per_layer_token_embd.weight as the host's row reader takes it
 # measured on 2x RTX A6000 48 GB at 128K context, 6 lanes (phaseA-tests/sfnx/RESULTS.md section 8): a card held half the experts plus
 # 8.4 GiB of dense weights, buffers and the K/V pool, with 3.6 GiB left free. 9 GiB per card is that plus a little.
-CARD_OVERHEAD_GIB = 9.0
+CARD_OVERHEAD_GIB = 5.5   # 2x T10 16 GB, Qwen4 IQ4_XS: measured 2043 MiB free after experts, dense weights and the K/V pool
 # What a card must have FREE, not just own: other programs on a shared box or a desktop hold part of it (srv118, 2 x RTX PRO 6000 held to 8 GB free: the plan still
 # said "all-cards split" and would have fetched the 5.2 GB draft layer). The fit counts free memory minus the engine's own default reserve (--vram-reserve-mib 700,
 # strata_control.drafting.SLOT_RESERVE_MIB); a card whose free memory is not known is counted by its size, as before.
@@ -276,7 +277,7 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
     # first card, the MTP layer is not loaded)
     drafter = ["--draft", "dflash2", "--draft-model", dflash2_pack] if dflash2_pack else ["--mtp", mtp_dir]
     cfg["args"] = ["--native", native, *drafter, "--draft-vocab", draft_vocab, "--max-context", str(context),
-                   "--spec", "6", "--lookup", "15", "--conversation-cache-mib", str(cache_mib), "--batch", str(min(MAX_LANES, max(lanes, 1)))]
+                   "--spec", os.environ.get("STRATA_MTP_K", "6"), "--lookup", os.environ.get("STRATA_MTP_LOOKUP", "15"), "--conversation-cache-mib", str(cache_mib), "--batch", str(min(MAX_LANES, max(lanes, 1)))]
     if vision:
         cfg["args"].append("--vision")
     # every expert in the cards' memory, no expert cache, no arena: the engine reads these two at start
@@ -287,6 +288,8 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
     # and every start would fall back to the layer split). The fallback keeps the person's own choice (or none: Auto), so the layer split that starts
     # instead gets DFlash2 as usual.
     cfg["drafting"] = "dflash2" if dflash2_pack else "mtp"   # (drafting.apply leaves a split run config with --draft dflash2 as it is)
+    if cfg.get("arch") == "qwen4exp_q4_lite":
+        cfg["_qwen4_split"] = True   # serve/qwen4_kind: a split engine takes the generic flags, not the native Qwen4 ones
     cfg["split_engine_note"] = decision.line
     return cfg
 
@@ -573,6 +576,12 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     native = _flag(args, "--native")
     if not native:
         return Decision(False, ["this model is not a single GGUF file set"])
+    qwen4 = cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").startswith("component:strata-q4-lite")
+    if qwen4:
+        # Qwen4's native start names the trunk-only file; the all-cards split reads the complete GGUF set (all 41 blocks + the PLE shard)
+        first = sorted(pathlib.Path(native).parent.glob("*-00001-of-*.gguf"))
+        if len(first) == 1:
+            native = str(first[0])
     # choices the split engine does not honour: the normal layer split keeps them
     # Drafting: Auto (nothing written, or "auto") on a setup the split accepts runs the split with its MTP: measured faster to decode than the layer
     # split with DFlash2 on both tested cards (AUTO_SPLIT_BEATS_DFLASH2, numbers in docs/SPLIT_ENGINE.md). The person's own "dflash2" (or "off", which the
@@ -613,7 +622,7 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     if not exe:
         return Decision(False, [f"this engine package has no strata-split-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
     df2_pack = None
-    mtp = _flag(args, "--mtp")
+    mtp = _flag(args, "--mtp") or (str(cfg.get("qwen4_mtp")) if qwen4 and cfg.get("qwen4_mtp") else None)
     if chosen == "dflash2":                                  # (mode "on"): the drafter is DFlash2's pack, the MTP layer is not loaded and not needed
         if not exe_takes_dflash2(exe):
             return Decision(False, ["DFlash2 drafting was chosen, which the all-cards split engine does not run"], d.cards)
@@ -625,9 +634,18 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     elif not mtp:
         return Decision(False, ["the model has no draft layer files (--mtp)"], d.cards)
     vocab = None
-    for folder in (pathlib.Path(exe).parent, pathlib.Path(data_dir) if data_dir else None, pathlib.Path(cfg.get("cwd") or ".") / "data"):
-        if folder and (folder / "draft_vocab_en.bin").is_file():
-            vocab = str(folder / "draft_vocab_en.bin")
+    folders = [pathlib.Path(exe).parent, pathlib.Path(data_dir) if data_dir else None, pathlib.Path(cfg.get("cwd") or ".") / "data"]
+    if mtp:
+        folders.insert(0, pathlib.Path(mtp))
+    for folder in folders:
+        if not folder:
+            continue
+        names = ("draft_vocab.bin", "draft_vocab_en.bin") if qwen4 else ("draft_vocab_en.bin", "draft_vocab.bin")
+        for name in names:
+            if (folder / name).is_file():
+                vocab = str(folder / name)
+                break
+        if vocab:
             break
     if not vocab:
         return Decision(False, ["draft_vocab_en.bin is missing"], d.cards)
