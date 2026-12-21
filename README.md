@@ -1,12 +1,157 @@
-# Strata `sm75` (Dual Turing TP2 K8V4 / K8V8 Optimized Fork)
+# Strata `sm75`（双卡 Turing TP2 优化版：K8V4 & K8V8）
 
-> Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.31`) · Docker Hub: [`nazawsze/strata-sm75`](https://hub.docker.com/r/nazawsze/strata-sm75)
->
-> 专为双卡 NVIDIA Turing (`sm_75`，已在双 Tesla T10 16GB 上调优验证) 打造的 **K8V4 (`500K` / `464K 1主+3子并发`) & K8V8 (`384K`)** `strata-split-2` 优化版本。
-> 详情、实测榜单、编译与 Compose 部署指南请直接查看：**[deploy/sm75-tp2/README.md](deploy/sm75-tp2/README.md)**。
+> 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) **`v0.2.31`** · Docker Hub：[`nazawsze/strata-sm75`](https://hub.docker.com/r/nazawsze/strata-sm75) · 二进制发布：[`v0.2.31-sm75`](https://github.com/NaZawsze/strata-sm75/releases/tag/v0.2.31-sm75)
+
+本仓库是针对 **双卡 NVIDIA Turing（`sm_75` 架构）GPU**（已在 `2× Tesla T10 16GB` 实机调优验证，兼容 T4 / RTX 2080 Ti / Quadro RTX 等双卡环境）的 **Qwen4-35B-A3B (`UD-IQ4_XS`)** 推理优化分支，包含：
+1. **`engine/src/split/src/`**：双卡 TP2 `strata-split-2` CUDA 内核级优化（QSA 采样 Top-K 与双卡切分、4×64 合并访存、WMMA `m8n32k16` 注意力、GDN 零溢出 2 CTAs/SM、`T_IQ4_XS` 寄存器 PRMT 解量化、MTP 动态步长校准）；
+2. **`terminal/`**：`0.2.31` 控制面补丁（放开 `sm_75` 走 split 引擎、`FNX_KV` / `FNX_KV_TIGHT` / `FNX_DRAFT_DYN` 透传、只读监控 `/metrics` 免密访问）。
 
 ---
 
+## 一、 分支与版本选择
+
+| 分支 | KV 格式 | 推荐场景 | 上下文 / 并发 | 对应 Compose 文件 |
+|---|---|---|---|---|
+| **`k8v4`** | `K int8 + V q4_0` | **主力推荐**：长上下文、多 Agent 并发 | **512K** (`524288`, 单路) / **464K 池** (`475136`, `--batch 4` 1主+3子) | `docker-compose.yaml` / `docker-compose.464k-3agents.yaml` / `docker-compose.hostmount-*.yaml` |
+| **`k8v8`** | `K int8 + V int8` | **更高 V 精度**（`FNX_KV=int8`） | **384K** (`393216`, 单路) | `docker-compose.yaml` / `docker-compose.hostmount.yaml` |
+| **`main`** | 总览源码库 | 查看全部优化源码、Dockerfile 与文档 | — | 详见 `deploy/sm75-tp2/` |
+
+---
+
+## 二、 准备模型文件（所有方式通用）
+
+部署目录下需要准备官方或转换好的 `Qwen4-35B-A3B-UD-IQ4_XS` 模型与配套组件，放入 `./models/UD-IQ4_XS/`：
+* `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` & `-00002-of-00002.gguf`
+* `mtp-rt/`（包含 `draft_vocab.bin` 等 MTP 草稿层文件）
+* `mmproj-Q8_0.gguf`、`trunk40-UD-IQ4_XS.gguf`（开启 `--vision` 视觉识图时需要）
+* `./data/Strata-data/packs/qwen4-35b-a3b-ud-iq4_xs/tokenizer`（Strata 词表/pack 数据）
+
+> **宿主机内存建议**：开启 `--conversation-cache-mib 8192` / `10240` 时，若物理内存为 32 GB，建议主机配 **16 GB SSD Swap**（`vm.swappiness=10`）防止长会话缓存触发 OOM；64 GB 内存可直接全内存运行。
+
+---
+
+## 三、 使用方法（三选一）
+
+### 方式 1：直接拉取 Docker Hub 成品镜像运行（最省事，适合新部署）
+
+成品镜像已经内置编译好的 `strata-split-2-sm75` 和全部 5 个控制面补丁，无需手动下载补丁或编译：
+
+#### A. 运行 `k8v4`（推荐）
+```bash
+git clone -b k8v4 https://github.com/NaZawsze/strata-sm75.git
+cd strata-sm75
+
+# 1) 512K 单路长上下文版（默认，模型名: qwen4-35b-a3b-ud-iq4_xs_500k）
+docker compose up -d
+
+# 2) 或运行 464K 共享池 + 1主+3子代理多并发版（模型名: qwen4-35b-a3b-ud-iq4_xs_464k3agents）
+docker compose -f docker-compose.464k-3agents.yaml up -d
+```
+
+#### B. 运行 `k8v8`（K int8 + V int8 高精度版）
+```bash
+git clone -b k8v8 https://github.com/NaZawsze/strata-sm75.git
+cd strata-sm75
+
+# 384K 上下文（模型名: qwen4-35b-a3b-ud-iq4_xs_k8v8_384k）
+docker compose up -d
+```
+
+---
+
+### 方式 2：已有官方 `0.2.31-cuda13` 镜像，使用宿主机 `-v` 挂载补丁（免重下 6.7 GB 镜像）
+
+如果你机器上原本就有官方上游镜像 `ghcr.io/niko1221/strata:0.2.31-cuda13`，只需要下载 **1 个 `62 MB` 优化引擎二进制**，其余 **5 个 Python 补丁文件**直接从本仓库通过 `-v` 挂载覆盖容器文件即可运行：
+
+```bash
+# 以 k8v4 分支为例（k8v8 分支同理）：
+git clone -b k8v4 https://github.com/NaZawsze/strata-sm75.git
+cd strata-sm75
+
+# 1) 从 GitHub Release 下载 62 MB 预编译 sm75 引擎二进制
+mkdir -p bin
+curl -L -o bin/strata-split-2-sm75 \
+  https://github.com/NaZawsze/strata-sm75/releases/download/v0.2.31-sm75/strata-split-2-sm75
+chmod +x bin/strata-split-2-sm75
+
+# 2) 直接启动宿主机挂载版 Compose（复用官方 0.2.31 镜像 + -v 挂载仓库补丁）
+# k8v4 512K 单路：
+docker compose -f docker-compose.hostmount-512k.yaml up -d
+# 或 k8v4 464K + 3 Agents 多并发：
+docker compose -f docker-compose.hostmount-464k-3agents.yaml up -d
+
+# （若在 k8v8 分支，同样下载上述 bin/strata-split-2-sm75 后执行：）
+# docker compose -f docker-compose.hostmount.yaml up -d
+```
+
+---
+
+### 方式 3：补丁怎么手动集成到已有环境 / 从源码编译
+
+如果你想手动给现有 Strata `0.2.31` 容器或源码打补丁：
+
+1. **5 个 Python 控制面补丁**（与容器内路径一一对应）：
+   * `terminal/strata_control/split_engine.py` → `/opt/strata/terminal/strata_control/split_engine.py`
+   * `terminal/strata_control/qwen4_family.py` → `/opt/strata/terminal/strata_control/qwen4_family.py`
+   * `terminal/strata_control/vision_reader.py` → `/opt/strata/terminal/strata_control/vision_reader.py`
+   * `terminal/strata_cli/launch/runner.py` → `/opt/strata/terminal/strata_cli/launch/runner.py`
+   * `terminal/serve/server.py` → `/opt/strata/terminal/serve/server.py`
+2. **1 个 `sm75` 引擎二进制**：
+   * 放到容器 `/opt/strata/components/shapes/q4_lite/engine/0.1.79-linux-x86_64-cuda-cuda13/strata-split-2-sm75`（`chmod +x`）
+3. **关键运行环境变量**：
+   * `STRATA_SPLIT_ENGINE=on`（强制启用双卡 split 引擎）
+   * `FNX_KV=k8v4`（K8V4 模式）或 `FNX_KV=int8`（K8V8 模式）
+   * `FNX_KV_TIGHT=1`、`FNX_PF_ROWS=3072`、`FNX_PF_PASS=2`、`FNX_ONEHOP=2`、`FNX_PEER=0`、`FNX_ARENA=0`、`FNX_EXPERT_RAM_GIB=off`
+   * `STRATA_MTP_K=6`、`FNX_DRAFT_DYN=1`、`FNX_DRAFT_ADAPT=1`、`FNX_DRAFT_PROBE=16`、`STRATA_MTP_LOOKUP=15`
+   * 多并发推荐补充：`PARALLEL=4`、`STRATA_ADMIT_SHORT_FIRST=32768`、`STRATA_ADMIT_MAX_WAIT_S=25`
+4. **从源码自行编译引擎**（CUDA 13 环境）：
+   ```bash
+   cmake -S engine -B build -G Ninja \
+     -DCMAKE_BUILD_TYPE=Release \
+     -DSTRATA_BUILD_SPLIT=ON -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON \
+     -DSTRATA_BUILD_TESTS=OFF -DSTRATA_GEOMETRY=flash_next \
+     -DSTRATA_SPLIT_ARCH=75 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_PF_JOB=64
+   ninja -j 12 -C build strata-split-2
+   ```
+
+---
+
+## 四、 启动验证与客户端连接
+
+1. **查看服务状态**（首次冷加载权重约 45～55 秒）：
+   ```bash
+   curl http://127.0.0.1:8002/health
+   curl -H "Authorization: Bearer sk-strata-t10-secret" http://127.0.0.1:8002/v1/models
+   # 只读监控面板 & metrics（已放开免密访问）：
+   # 浏览器打开 http://<服务器IP>:8002/#monitor
+   ```
+2. **客户端接入配置**（OpenCode / ZCode / 任意 OpenAI & Anthropic 兼容客户端）：
+   * **Base URL**：`http://<服务器IP>:8002/v1`
+   * **API Key**：`sk-strata-t10-secret`（仅供内网使用，如需公网暴露请修改 Compose 与 JSON 中的 `api_key`）
+   * **Model ID**：
+     * `k8v4` 512K 版：`qwen4-35b-a3b-ud-iq4_xs_500k`
+     * `k8v4` 464K+3Agent 版：`qwen4-35b-a3b-ud-iq4_xs_464k3agents`（客户端建议写 `context: 438272`，给服务端 `475136` KV 池留约 4 万 tokens 给 3 个并发子代理防换页；并限制单批并发子代理不超过 3 个）
+     * `k8v8` 384K 版：`qwen4-35b-a3b-ud-iq4_xs_k8v8_384k`
+
+---
+
+## 五、 实测性能总览（`2× Tesla T10 16GB`, `Qwen4-35B-A3B-UD-IQ4_XS`）
+
+| 版本 / 模式 | 上下文上限 | 并发 | 短 Decode | 32K Prefill | 426K / 488K Prefill | 剩余显存 (GPU0 / GPU1) |
+|---|---|---:|---:|---:|---:|---|
+| 原 `0.2.27` K8V4 | 500K | 1 | 176.5 tok/s | 2,720 tok/s | 1,761 / 1,652 tok/s | ~102 / 1,042 MiB |
+| 上游 `0.2.31` Stock | 500K | 1 | 127.3 tok/s | 2,344 tok/s | 2,297 / 2,182 tok/s | 3,102 / 2,230 MiB |
+| **`k8v4` 512K（本仓库）** | **500K (`524288`)** | 1 | **175.7 tok/s** (`426K 116.3`) | **3,494.3 tok/s** | **3,102.3 / 3,006.3 tok/s** | 100 / 1,040 MiB |
+| **`k8v4` 464K + 3 Agents** | **464K池 (`475136`)** | **4** | 单路 160 / 3路重上下文各 45~65 tok/s | — | 实得 468,480 KV 位置 | 187 / 1,127 MiB |
+| **`k8v8` 384K（本仓库）** | **384K (`393216`)** | 1 | **201.8 tok/s** | **3,518.0 tok/s** (`ZX-9173` 通过) | — | **257 / 1,197 MiB** |
+
+完整阶段剖析与调优记录见 [deploy/sm75-tp2/docs/T10_Strata_Qwen4_优化与进度报告.md](deploy/sm75-tp2/docs/T10_Strata_Qwen4_优化与进度报告.md)。
+
+> 当前所在分支：**`k8v4`** — K8V4 主力分支（已预置 `docker-compose.yaml` [512K]、`docker-compose.464k-3agents.yaml` [464K+3Agent] 及对应 `hostmount` `-v` 挂载模板）。
+
+---
+
+<!-- UPSTREAM_README_START -->
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
