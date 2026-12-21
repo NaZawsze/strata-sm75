@@ -6,6 +6,18 @@
 
 ---
 
+## 适用范围与兼容性边界（务必先看）
+
+| 维度 | 当前实际验证（100% 实测通过） | 代码理论支持（兼容未逐一压测） | 明确不支持（切勿混用） |
+|---|---|---|---|
+| **GPU 硬件** | **双卡 `Tesla T10 16GB`**（`sm_75`，32 GB 总显存，主机 32 GB RAM + 16 GB SSD Swap，PCIe x8 host-ring） | 其它**恰好 2 张** NVIDIA Turing **`sm_75`** GPU 且总显存 ≥ 32 GB（如 `2× Tesla T4 16GB`、`2× Quadro RTX 5000/6000/8000`、`2× RTX 2080 Ti 22GB 魔改版`） | 单卡、3/4/8 卡；非 `sm_75` 架构（Ampere `sm_86`、Ada `sm_89`、Blackwell `sm_120` 等，二进制编译参数硬绑定 `STRATA_SPLIT_ARCH=75, CARDS=2`）；双卡总显存 < 24 GB（如标准 `2× 2080 Ti 11GB` 放不下全量专家+长上下文） |
+| **模型架构** | **`Qwen4-35B-A3B`**（`NL=40 + MTP`, `256` 专家 `top-8`, `N=2048, FF=512`） | 同几何微调衍生版（如 Qwen4-35B-A3B Abliterated 等完全同结构 GGUF） | `Qwen3.8-Flash-Next`（48层/512专家）、`Qwen3.8-27B` Dense 等其它几何模型（`model.hpp` 与 `split_engine.py` 已硬编码 `40层/256专家`） |
+| **量化格式** | **`UD-IQ4_XS`**（全量 256 专家常驻显存，含视觉 `mmproj-Q8_0.gguf` + `trunk40-UD-IQ4_XS.gguf` 与 `mtp-rt`；`Step 5b` 寄存器 PRMT 解量化重点针对 `T_IQ4_XS` 调优） | `IQ2_S`、`IQ3_XXS`、`IQ3_S`、`Q2_0`、`IQ4_NL`、`Q4_0`、`Q4_K`、`Q5_K`、`Q5_1`、`Q8_0`（源码 `EXPERT_TYPES` 与内核均支持；在 32 GB 总显存双卡上，高于 `IQ4_XS` 的码率通常放不下全量专家） | `.strata` 私有专有格式（仅支持 GGUF）、未在 `EXPERT_TYPES` 中的其它量化格式 |
+
+> 一句话总结：**当前成品二进制与镜像专门面向“双卡 Turing `sm_75`（≥32 GB 总显存）+ `Qwen4-35B-A3B`”**；并非只硬编码支持 `UD-IQ4_XS` 一款量化（代码兼容 `IQ2_S~Q8_0` 等多种 GGUF 专家量化），但在 32 GB 双卡 T10 上只有 `UD-IQ4_XS` 级别体积能在全量专家常驻显存的同时留出 384K～500K 上下文空间，且当前端到端速度与正确性仅针对 **`2× T10 + Qwen4-35B-A3B-UD-IQ4_XS`** 做过完整实测。
+
+---
+
 ## 一、 我们做了什么 & 做了哪些核心优化
 
 ### 1. CUDA 内核与推理引擎无损优化（Step 1 – Step 5，`engine/src/split/src/`）
