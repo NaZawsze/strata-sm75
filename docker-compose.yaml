@@ -1,11 +1,11 @@
-# Qwen4-35B-A3B: K8V4 + 464K KV pool (475136) + 1 main + 3 subagents (--batch 4)
+# Qwen4-35B-A3B K8V8 384K (K int8 + V int8, 393216 context, --batch 1)
 name: strata_qwen4_tp
 services:
   strata_qwen4_tp:
-    image: nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v4
+    image: nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v8
     container_name: strata_qwen4_tp
     entrypoint: ["/bin/sh", "-lc"]
-    command: ["exec /opt/strata/terminal/python/bin/python3 /opt/strata/terminal/serve/server.py --engine strata --config /data/install/strata-qwen4-k8v4-464k3agents.json --port 8080 --open"]
+    command: ["exec /opt/strata/terminal/python/bin/python3 /opt/strata/terminal/serve/server.py --engine strata --config /data/install/strata-qwen4-k8v8-384k.json --port 8080 --open"]
     restart: unless-stopped
     ipc: host
     stop_grace_period: 180s
@@ -19,26 +19,25 @@ services:
     volumes:
       - ./models/UD-IQ4_XS:/models
       - ./data:/data
+      - ./deploy/sm75-tp2/config/strata-qwen4-k8v8-384k.json:/data/install/strata-qwen4-k8v8-384k.json:ro
     environment:
       MODEL_PATH: "/models"
       FAMILY: "qwen4-35b-a3b"
       MODEL: "UD-IQ4_XS"
-      CONTEXT: "475136"
+      CONTEXT: "393216"
       KV: "int8"
       DRAFTING: "mtp"
       VISION: "gpu"
       GPU: "0,1"
-      PARALLEL: "4"
-      STRATA_ADMIT_SHORT_FIRST: "32768"
-      STRATA_ADMIT_MAX_WAIT_S: "25"
+      PARALLEL: "1"
       TUNE: "skip"
       PORT: "8080"
-      API_KEY: "sk-your-strata-api-key"
+      API_KEY: "sk-strata-t10-secret"
       STRATA_SPLIT_ENGINE: "on"
       FNX_PF_ROWS: "3072"
       FNX_PF_PASS: "2"
       FNX_KV_TIGHT: "1"
-      FNX_KV: "k8v4"
+      FNX_KV: "int8"
       FNX_PEER: "0"
       FNX_ARENA: "0"
       FNX_ONEHOP: "2"

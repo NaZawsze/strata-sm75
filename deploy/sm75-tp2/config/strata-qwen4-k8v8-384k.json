@@ -1,9 +1,9 @@
 {
   "cwd": "/opt/strata/terminal",
   "tokenizer": "/data/Strata-data/packs/qwen4-35b-a3b-ud-iq4_xs/tokenizer",
-  "model_name": "qwen4-35b-a3b-ud-iq4_xs_464k3agents",
+  "model_name": "qwen4-35b-a3b-ud-iq4_xs_k8v8_384k",
   "arch": "qwen4exp_q4_lite",
-  "log": "/data/state/strata/launch/k8v4-428k.engine.log",
+  "log": "/data/state/strata/launch/k8v8-384k.engine.log",
   "lib_dirs": [],
   "port": 8080,
   "effort": "high",
@@ -33,7 +33,7 @@
     "--draft-vocab",
     "/models/mtp-rt/draft_vocab.bin",
     "--max-context",
-    "475136",
+    "393216",
     "--spec",
     "6",
     "--lookup",
@@ -41,13 +41,13 @@
     "--conversation-cache-mib",
     "8192",
     "--batch",
-    "4",
+    "1",
     "--vision"
   ],
   "host": "0.0.0.0",
-  "api_key": "sk-your-strata-api-key",
+  "api_key": "sk-strata-t10-secret",
   "open_browser": false,
-  "parallel": 4,
+  "parallel": 1,
   "exe": "/opt/strata/components/shapes/q4_lite/engine/0.1.79-linux-x86_64-cuda-cuda13/strata-split-2-sm75",
   "args": [
     "--native",
@@ -57,7 +57,7 @@
     "--draft-vocab",
     "/models/mtp-rt/draft_vocab.bin",
     "--max-context",
-    "475136",
+    "393216",
     "--spec",
     "6",
     "--lookup",
@@ -65,7 +65,7 @@
     "--conversation-cache-mib",
     "8192",
     "--batch",
-    "4",
+    "1",
     "--vision"
   ],
   "env": {
@@ -76,7 +76,7 @@
     "FNX_PF_PASS": "2",
     "FNX_ONEHOP": "2",
     "FNX_PEER": "0",
-    "FNX_KV": "k8v4",
+    "FNX_KV": "int8",
     "FNX_DRAFT_ADAPT": "1",
     "FNX_DRAFT_DYN": "1",
     "FNX_DRAFT_PROBE": "16"
@@ -84,7 +84,7 @@
   "split_fallback": null,
   "drafting": "mtp",
   "_qwen4_split": true,
-  "split_engine_note": "K8V4 428K client / 464K KV pool (1 main + 3 subagents): --batch 4, --max-context 475136, 8192 MiB conv cache, short-first 32K, GPU Q8 vision.",
+  "split_engine_note": "K8V8 384K: tight KV, 3072 prefill rows, K int8 + V int8, GPU Q8 vision.",
   "args_derived": [
     "--native",
     "/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
@@ -93,7 +93,7 @@
     "--draft-vocab",
     "/models/mtp-rt/draft_vocab.bin",
     "--max-context",
-    "475136",
+    "393216",
     "--spec",
     "6",
     "--lookup",
@@ -101,11 +101,10 @@
     "--conversation-cache-mib",
     "8192",
     "--batch",
-    "4",
+    "1",
     "--vision"
   ],
   "aliases": [
-    "qwen4-35b-a3b-ud-iq4_xs_500k",
-    "qwen4-35b-a3b-ud-iq4_xs_428k"
+    "qwen4-35b-a3b-ud-iq4_xs_384k"
   ]
 }
