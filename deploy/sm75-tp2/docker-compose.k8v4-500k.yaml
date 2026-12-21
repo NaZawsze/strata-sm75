@@ -1,0 +1,55 @@
+# Qwen4-35B-A3B: K8V4 (K int8 + V q4_0) + 500K (524288) + GPU Q8 vision
+name: strata_qwen4_tp
+services:
+  strata_qwen4_tp:
+    image: nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v4
+    container_name: strata_qwen4_tp
+    entrypoint: ["/bin/sh", "-lc"]
+    command: ["exec /opt/strata/terminal/python/bin/python3 /opt/strata/terminal/serve/server.py --engine strata --config /data/install/strata-qwen4-k8v4-500k.json --port 8080 --open"]
+    restart: unless-stopped
+    ipc: host
+    stop_grace_period: 180s
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    shm_size: "2gb"
+    ports:
+      - "8002:8080"
+    volumes:
+      - ./models/UD-IQ4_XS:/models
+      - ./data:/data
+    environment:
+      MODEL_PATH: "/models"
+      FAMILY: "qwen4-35b-a3b"
+      MODEL: "UD-IQ4_XS"
+      CONTEXT: "524288"
+      KV: "int8"
+      DRAFTING: "mtp"
+      VISION: "gpu"
+      GPU: "0,1"
+      PARALLEL: "1"
+      TUNE: "skip"
+      PORT: "8080"
+      API_KEY: "sk-your-strata-api-key"
+      STRATA_SPLIT_ENGINE: "on"
+      FNX_PF_ROWS: "3072"
+      FNX_PF_PASS: "2"
+      FNX_KV_TIGHT: "1"
+      FNX_KV: "k8v4"
+      FNX_PEER: "0"
+      FNX_ARENA: "0"
+      FNX_ONEHOP: "2"
+      STRATA_MTP_K: "6"
+      FNX_DRAFT_ADAPT: "1"
+      FNX_DRAFT_DYN: "1"
+      FNX_DRAFT_PROBE: "16"
+      STRATA_MTP_LOOKUP: "15"
+      FNX_EXPERT_RAM_GIB: "off"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

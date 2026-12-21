@@ -1,3 +1,12 @@
+# Strata `sm75` (Dual Turing TP2 K8V4 / K8V8 Optimized Fork)
+
+> Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.31`) · Docker Hub: [`nazawsze/strata-sm75`](https://hub.docker.com/r/nazawsze/strata-sm75)
+>
+> 专为双卡 NVIDIA Turing (`sm_75`，已在双 Tesla T10 16GB 上调优验证) 打造的 **K8V4 (`500K` / `464K 1主+3子并发`) & K8V8 (`384K`)** `strata-split-2` 优化版本。
+> 详情、实测榜单、编译与 Compose 部署指南请直接查看：**[deploy/sm75-tp2/README.md](deploy/sm75-tp2/README.md)**。
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
