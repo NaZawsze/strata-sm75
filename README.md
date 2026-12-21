@@ -168,7 +168,16 @@ docker compose -f docker-compose.hostmount-464k-3agents.yaml up -d
 
 ---
 
-## 六、 实测性能总览（`2× Tesla T10 16GB`, `Qwen4-35B-A3B-UD-IQ4_XS`）
+## 六、 实测性能总览与基准机配置
+
+> **测试机硬件与系统环境（所有对比数据均基于同一台实机测得）**
+> * **主板 / 平台**：ASUS X99-WS/IPMI（已开启 `Above 4G Decoding`）
+> * **CPU**：Intel Xeon E5-2643 v4 @ 3.40GHz（6 核 12 线程）
+> * **内存 & 交换**：32 GB（2×16GB DDR4-2400 双通道，系统可见 `30,974 MiB`）+ `16 GiB` XFS SSD Swap（`vm.swappiness=10`）
+> * **GPU**：`2× NVIDIA Tesla T10 16GB`（Turing `sm_75`，总显存 `32 GB`，功耗墙 `150 W`/卡）
+> * **PCIe 链路**：实测 **`PCIe Gen3 x8`**（槽位上限 x16，`host-ring` 带宽约 `~6.2 GB/s`，未启用 P2P / NCCL；若跑满 Gen3 x16 与四通道内存成绩会更好）
+> * **软件与驱动**：Linux Docker + NVIDIA Driver `610.57.04` / CUDA 13（`0.2.31-cuda13`）
+> * **测试模型**：`Qwen4-35B-A3B-UD-IQ4_XS`（256 专家全常驻显存）+ `mtp-rt` + `mmproj-Q8_0.gguf`（GPU Q8 视觉）
 
 | 版本 / 模式 | 上下文上限 | 并发 | 短 Decode | 32K Prefill | 426K / 488K Prefill | 剩余显存 (GPU0 / GPU1) |
 |---|---|---:|---:|---:|---:|---|
