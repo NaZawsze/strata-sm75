@@ -4,6 +4,11 @@
 
 本仓库是面向 **双卡 NVIDIA Turing（`sm_75` 架构）GPU**（已在 `2× Tesla T10 16GB` 实机调优验证，兼容 T4 / RTX 2080 Ti / Quadro RTX 等双卡环境）打造的 **Qwen4-35B-A3B (`UD-IQ4_XS`)** 高性能推理版本：保留了 Strata `0.2.31` Web 前端与控制面特性，同时融合并深度优化了双卡 `sm_75` `strata-split-2` 推理引擎。
 
+* **成品镜像仓库（Docker Hub）**：https://hub.docker.com/r/nazawsze/strata-sm75
+  * `nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v4`（及 `:latest`，512K 单路 / 464K+3Agent）
+  * `nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v8`（384K K int8 + V int8）
+* **已有官方镜像快速升级**：使用各分支的 `docker-compose.hostmount*.yaml`（官方 `ghcr.io/niko1221/strata:0.2.31-cuda13` + `-v` 挂载 [Release](https://github.com/NaZawsze/strata-sm75/releases/tag/v0.2.31-sm75) 的 `62 MB` 二进制与本仓库 5 个 `.py` 补丁）。
+
 ---
 
 ## 适用范围与兼容性边界（务必先看）
@@ -61,7 +66,9 @@
 * `mmproj-Q8_0.gguf`、`trunk40-UD-IQ4_XS.gguf`（开启 `--vision` 视觉识图时需要）
 * `./data/Strata-data/packs/qwen4-35b-a3b-ud-iq4_xs/tokenizer`（Strata 词表/pack 数据）
 
-> **宿主机内存建议**：开启 `--conversation-cache-mib 8192` / `10240` 时，若物理内存为 32 GB，建议主机配 **16 GB SSD Swap**（`vm.swappiness=10`）防止长会话缓存触发 OOM；64 GB 内存可直接全内存运行。
+> **宿主机内存与初始化提示**：
+> * 开启 `--conversation-cache-mib 8192` / `10240` 时，若物理内存为 32 GB，建议主机配 **16 GB SSD Swap**（`vm.swappiness=10`）防止长会话缓存触发 OOM；64 GB 内存可直接全内存运行。
+> * 全新空 `./data` 目录首次启动需已包含 `/data/Strata-data/packs/qwen4-35b-a3b-ud-iq4_xs/tokenizer`（可通过官方镜像首次拉起自动生成一次 packs，或从已有 Strata data 目录复制）；另外 Compose 中直接通过 `--config ...json`（`:ro`）启动时，实际生效的 `api_key`、`--max-context`、`--batch` 与 `env` 以对应 `.json` 配置文件为准。
 
 ---
 
@@ -181,8 +188,8 @@ docker compose -f docker-compose.hostmount-464k-3agents.yaml up -d
 
 | 版本 / 模式 | 上下文上限 | 并发 | 短 Decode | 32K Prefill | 426K / 488K Prefill | 剩余显存 (GPU0 / GPU1) |
 |---|---|---:|---:|---:|---:|---|
-| 原 `0.2.27` K8V4 | 500K | 1 | 176.5 tok/s | 2,720 tok/s | 1,761 / 1,652 tok/s | ~102 / 1,042 MiB |
-| 上游 `0.2.31` Stock | 500K | 1 | 127.3 tok/s | 2,344 tok/s | 2,297 / 2,182 tok/s | 3,102 / 2,230 MiB |
+| 原 `0.2.27` K8V4（初版 TP2 基线） | 500K | 1 | 176.5 tok/s | 2,720 tok/s | 1,761 / 1,652 tok/s | ~102 / 1,042 MiB |
+| **上游 `0.2.31` 官方原生（未改动）** | 500K | 1 | 127.3 tok/s | 2,344 tok/s | 2,297 / 2,182 tok/s | 3,102 / 2,230 MiB |
 | **`k8v4` 512K（本仓库）** | **512K (`524288`, ID `_500k`)** | 1 | **175.7 tok/s** (`426K 116.3`) | **3,494.3 tok/s** | **3,102.3 / 3,006.3 tok/s** | 100 / 1,040 MiB |
 | **`k8v4` 464K + 3 Agents（本仓库）** | **464K池 (`475136`, ID `_464k3agents`)** | **4** | 单路 160 / 3路重上下文各 45~65 tok/s | — | 实得 468,480 KV 位置 | 187 / 1,127 MiB |
 | **`k8v8` 384K（本仓库）** | **384K (`393216`, ID `_k8v8_384k`)** | 1 | **201.8 tok/s** | **3,518.0 tok/s** (`ZX-9173` 通过) | — | **257 / 1,197 MiB** |
