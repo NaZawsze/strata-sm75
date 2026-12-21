@@ -163,35 +163,38 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
 // k_gdn_ch_prep makes what does not depend on the state for every sub-chunk and head at once (T, P, G, the decays to the
 // end, b); k_gdn_ch_rec walks the sub-chunks in order per (value head, GCB columns), the state's columns in shared
 // memory. The sums come in another order than k_gdn_core's, row by row (fp32 either way).
-#if FNX_HIP
-// gfx12 has 64 KB of LDS a block: k_gdn_ch_rec takes 16 state columns (58 KB) in 128 threads, twice the blocks a head; every output's sum
-// runs in the same order as with 32 columns, so the results are bit-identical to the CUDA build's layout
+// 16 state columns (58 KB) in 128 threads, twice the blocks a head: the 32-column tile needs 72.6 KB of dynamic shared
+// memory, past Turing's 64 KB a block (and gfx12's 64 KB of LDS). Every output's sum runs in the same order either way,
+// so the results are bit-identical.
 constexpr int GCH = 32, GCB = 16, GCH_THREADS = 256, GCR_THREADS = 128, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
+#if FNX_ARCH == 75 && !FNX_HIP
+// Turing 64 KiB SMEM limit: GCH_CH=16 drops rec SMEM to ~31 KiB (2 CTAs/SM) and cuts k_gdn_ch_rec stack spills to 0
+constexpr int GCH_CH = 16, GCH_THREADS_CH = 128;
 #else
-constexpr int GCH = 32, GCB = 32, GCH_THREADS = 256, GCR_THREADS = 256, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
+constexpr int GCH_CH = GCH, GCH_THREADS_CH = GCH_THREADS;
 #endif
 constexpr int GCR_CG = GCB / 4;   // column groups of 4 in a block's columns
-// the decays from sums of up to GCH logs: --use_fast_math makes expf __expf, whose error grows with the argument (2 +
+// the decays from sums of up to GCH_CH logs: --use_fast_math makes expf __expf, whose error grows with the argument (2 +
 // 1.16 |x| ulp), so these go through double, which fast math leaves exact
 __device__ __forceinline__ float gch_exp(float x) { return (float) exp((double) x); }
-constexpr int GCH_PREP_FLOATS = 2 * GCH * GCH + 3 * GCH + 1;   // per sub-chunk and head: T, P, G, decay to end, b, G_last
-static_assert(GCR_THREADS == GCH * GCB / 8 * 2 && GCR_THREADS == HS / 4 * (GCB / 4), "k_gdn_ch_rec's thread tiles");
+constexpr int GCH_PREP_FLOATS = 2 * GCH_CH * GCH_CH + 3 * GCH_CH + 1;   // per sub-chunk and head: T, P, G, decay to end, b, G_last
+static_assert(GCR_THREADS == HS / 4 * (GCB / 4), "k_gdn_ch_rec's thread tiles");
 
-__global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __restrict__ xc, const float* __restrict__ ab,
+__global__ void __launch_bounds__(GCH_THREADS_CH) k_gdn_ch_prep(const float* __restrict__ xc, const float* __restrict__ ab,
                                                             const float* __restrict__ dt, const float* __restrict__ a,
                                                             const int* __restrict__ vmap, int nk, int nv, int C,
                                                             float* __restrict__ out) {
-    const int sc = blockIdx.x, lv = blockIdx.y, kh = vmap[lv] & 255, tid = threadIdx.x, t0 = sc * GCH;
-    const int n = min(GCH, C - t0), ch = (2 * nk + nv) * HS;
-    __shared__ float ks[GCH][HS + 1], qs[GCH][HS + 1], kk[GCH][GCH + 1], pp[GCH][GCH + 1], tt[GCH][GCH + 1];
-    __shared__ float lg[GCH], lgam[GCH], bb[GCH];
-    for (int e = tid; e < GCH * HS; e += GCH_THREADS) {
+    const int sc = blockIdx.x, lv = blockIdx.y, kh = vmap[lv] & 255, tid = threadIdx.x, t0 = sc * GCH_CH;
+    const int n = min(GCH_CH, C - t0), ch = (2 * nk + nv) * HS;
+    __shared__ float ks[GCH_CH][HS + 1], qs[GCH_CH][HS + 1], kk[GCH_CH][GCH_CH + 1], pp[GCH_CH][GCH_CH + 1], tt[GCH_CH][GCH_CH + 1];
+    __shared__ float lg[GCH_CH], lgam[GCH_CH], bb[GCH_CH];
+    for (int e = tid; e < GCH_CH * HS; e += GCH_THREADS_CH) {
         const int i = e / HS, r = e % HS;
         const float* row = xc + (size_t) (t0 + i) * ch;
         qs[i][r] = i < n ? row[kh * HS + r] : 0.f;
         ks[i][r] = i < n ? row[nk * HS + kh * HS + r] : 0.f;
     }
-    if (tid < GCH) {   // rows past the chunk: g = 1, b = 0 (no effect)
+    if (tid < GCH_CH) {   // rows past the chunk: g = 1, b = 0 (no effect)
         float l = 0.f, b = 0.f;
         if (tid < n) {
             const float* abt = ab + (size_t) (t0 + tid) * 2 * nv;
@@ -204,133 +207,109 @@ __global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __rest
     __syncthreads();
     if (tid == 0) {
         float s = 0.f;
-        for (int i = 0; i < GCH; ++i) lgam[i] = s += lg[i];
-    }
-    {   // k_i . k_j and q_i . k_j, each thread a 2 x 2 corner of both (the masks below keep j < i and j <= i)
-        static_assert(GCH_THREADS == GCH / 2 * (GCH / 2), "a 2 x 2 corner a thread");
-        const int i0 = (tid / (GCH / 2)) * 2, j0 = (tid % (GCH / 2)) * 2;
-        float k00 = 0.f, k01 = 0.f, k10 = 0.f, k11 = 0.f, q00 = 0.f, q01 = 0.f, q10 = 0.f, q11 = 0.f;
-#pragma unroll 4
-        for (int r = 0; r < HS; ++r) {
-            const float a0 = ks[i0][r], a1 = ks[i0 + 1][r], b0 = qs[i0][r], b1 = qs[i0 + 1][r], c0 = ks[j0][r], c1 = ks[j0 + 1][r];
-            k00 = fmaf(a0, c0, k00), k01 = fmaf(a0, c1, k01), k10 = fmaf(a1, c0, k10), k11 = fmaf(a1, c1, k11);
-            q00 = fmaf(b0, c0, q00), q01 = fmaf(b0, c1, q01), q10 = fmaf(b1, c0, q10), q11 = fmaf(b1, c1, q11);
-        }
-        kk[i0][j0] = k00, kk[i0][j0 + 1] = k01, kk[i0 + 1][j0] = k10, kk[i0 + 1][j0 + 1] = k11;
-        pp[i0][j0] = q00, pp[i0][j0 + 1] = q01, pp[i0 + 1][j0] = q10, pp[i0 + 1][j0 + 1] = q11;
+        for (int i = 0; i < GCH_CH; ++i) lgam[i] = s += lg[i];
     }
     __syncthreads();
-    for (int e = tid; e < GCH * GCH; e += GCH_THREADS) {
-        const int i = e / GCH, j = e % GCH;
+    {   // k_i . k_j and q_i . k_j, each thread a 2 x 2 corner of both (the masks below keep j < i and j <= i)
+        constexpr int NCORNERS = (GCH_CH / 2) * (GCH_CH / 2);
+        static_assert(NCORNERS <= GCH_THREADS_CH, "enough threads for corners");
+        if (tid < NCORNERS) {
+            const int i0 = (tid / (GCH_CH / 2)) * 2, j0 = (tid % (GCH_CH / 2)) * 2;
+            float k00 = 0.f, k01 = 0.f, k10 = 0.f, k11 = 0.f, q00 = 0.f, q01 = 0.f, q10 = 0.f, q11 = 0.f;
+#pragma unroll 4
+            for (int r = 0; r < HS; ++r) {
+                const float a0 = ks[i0][r], a1 = ks[i0 + 1][r], b0 = qs[i0][r], b1 = qs[i0 + 1][r], c0 = ks[j0][r], c1 = ks[j0 + 1][r];
+                k00 = fmaf(a0, c0, k00), k01 = fmaf(a0, c1, k01), k10 = fmaf(a1, c0, k10), k11 = fmaf(a1, c1, k11);
+                q00 = fmaf(b0, c0, q00), q01 = fmaf(b0, c1, q01), q10 = fmaf(b1, c0, q10), q11 = fmaf(b1, c1, q11);
+            }
+            kk[i0][j0] = k00, kk[i0][j0 + 1] = k01, kk[i0 + 1][j0] = k10, kk[i0 + 1][j0 + 1] = k11;
+            pp[i0][j0] = q00, pp[i0][j0 + 1] = q01, pp[i0 + 1][j0] = q10, pp[i0 + 1][j0 + 1] = q11;
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < GCH_CH * GCH_CH; e += GCH_THREADS_CH) {
+        const int i = e / GCH_CH, j = e % GCH_CH;
         const float dec = gch_exp(lgam[i] - lgam[j]);
         kk[i][j] = j < i ? bb[i] * dec * kk[i][j] : 0.f;   // A
         pp[i][j] = j <= i ? dec * pp[i][j] : 0.f;          // P
     }
     __syncthreads();
-    // T = (I + A)^{-1}, lower unit-triangular: row i = e_i - sum_{j<i} A_ij row j (a warp, a column each)
-    if (tid < GCH) {
-        const int m = tid;
-        for (int i = 0; i < GCH; ++i) {
+    // T = (I + A)^{-1}, lower unit-triangular
+    for (int i = 0; i < GCH_CH; ++i) {
+        if (tid < GCH_CH) {
+            const int m = tid;
             float v = i == m ? 1.f : 0.f;
             for (int j = m; j < i; ++j) v = fmaf(-kk[i][j], tt[j][m], v);
             tt[i][m] = m <= i ? v : 0.f;
-            __syncwarp();
         }
+        __syncthreads();
     }
-    __syncthreads();
     float* o = out + ((size_t) sc * nv + lv) * GCH_PREP_FLOATS;
-    for (int e = tid; e < GCH * GCH; e += GCH_THREADS) {
-        o[e] = tt[e / GCH][e % GCH];
-        o[GCH * GCH + e] = pp[e / GCH][e % GCH];
+    for (int e = tid; e < GCH_CH * GCH_CH; e += GCH_THREADS_CH) {
+        o[e] = tt[e / GCH_CH][e % GCH_CH];
+        o[GCH_CH * GCH_CH + e] = pp[e / GCH_CH][e % GCH_CH];
     }
-    if (tid < GCH) {
-        o[2 * GCH * GCH + tid] = gch_exp(lgam[tid]);
-        o[2 * GCH * GCH + GCH + tid] = gch_exp(lgam[GCH - 1] - lgam[tid]);
-        o[2 * GCH * GCH + 2 * GCH + tid] = bb[tid];
+    if (tid < GCH_CH) {
+        o[2 * GCH_CH * GCH_CH + tid] = gch_exp(lgam[tid]);
+        o[2 * GCH_CH * GCH_CH + GCH_CH + tid] = gch_exp(lgam[GCH_CH - 1] - lgam[tid]);
+        o[2 * GCH_CH * GCH_CH + 2 * GCH_CH + tid] = bb[tid];
     }
-    if (tid == 0) o[2 * GCH * GCH + 3 * GCH] = gch_exp(lgam[GCH - 1]);
+    if (tid == 0) o[2 * GCH_CH * GCH_CH + 3 * GCH_CH] = gch_exp(lgam[GCH_CH - 1]);
 }
 
-constexpr size_t GCH_REC_SMEM = sizeof(float) * (2 * GCH * (HS + 1) + HS * GCB + 4 * GCH * GCB + GCH_PREP_FLOATS);
-// a thread's share of a sub-chunk's inputs, fetched into registers while the sub-chunk before computes
-constexpr int GCH_KQ_PER = GCH * HS / GCR_THREADS, GCH_V_PER = GCH * GCB / GCR_THREADS,
-              GCH_PRE_PER = (GCH_PREP_FLOATS + GCR_THREADS - 1) / GCR_THREADS;
-static_assert(GCH * HS % GCR_THREADS == 0 && GCH * GCB % GCR_THREADS == 0, "even shares");
+constexpr size_t GCH_REC_SMEM = sizeof(float) * (2 * GCH_CH * (HS + 1) + HS * GCB + 4 * GCH_CH * GCB + GCH_PREP_FLOATS);
 
-__global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restrict__ xc, const float* __restrict__ prep,
-                                                           float* __restrict__ S, float* __restrict__ y32, int nk, int nv,
-                                                           const int* __restrict__ vmap, int C) {
+__global__ void __launch_bounds__(GCR_THREADS, GCH_CH == 16 ? 2 : 1) k_gdn_ch_rec(
+    const float* __restrict__ xc, const float* __restrict__ prep, float* __restrict__ S, float* __restrict__ y32, int nk, int nv,
+    const int* __restrict__ vmap, int C) {
     const int lv = blockIdx.x / GCH_REC_BLOCKS_PER_HEAD, c0 = (blockIdx.x % GCH_REC_BLOCKS_PER_HEAD) * GCB;
     const int kh = vmap[lv] & 255, tid = threadIdx.x, ch = (2 * nk + nv) * HS;
     extern __shared__ float gsm[];
     float(*ks)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm);
-    float(*qs)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm + GCH * (HS + 1));
-    float* ss = gsm + 2 * GCH * (HS + 1);   // [HS][GCB]: the state's columns c0.. (rows: the key dimension)
-    float* vv = ss + HS * GCB;              // [GCH][GCB] each: v; R; Y; U
-    float* rr = vv + GCH * GCB;
-    float* yy = rr + GCH * GCB;
-    float* uu = yy + GCH * GCB;
-    float* pre = uu + GCH * GCB;            // the sub-chunk's T, P, G, decay to end, b, G_last
+    float(*qs)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm + GCH_CH * (HS + 1));
+    float* ss = gsm + 2 * GCH_CH * (HS + 1);
+    float* vv = ss + HS * GCB;
+    float* rr = vv + GCH_CH * GCB;
+    float* yy = rr + GCH_CH * GCB;
+    float* uu = yy + GCH_CH * GCB;
+    float* pre = uu + GCH_CH * GCB;
     float* sst = S + (size_t) lv * HS * HS;
     for (int e = tid; e < HS * GCB; e += GCR_THREADS) ss[e] = sst[(size_t) (e / GCB) * HS + c0 + e % GCB];
     const float scale = rsqrtf((float) HS);
-    const int nsub = (C + GCH - 1) / GCH;
-    float kq[2][GCH_KQ_PER], vr[GCH_V_PER], pr[GCH_PRE_PER];
-    auto fetch = [&](int sc) {
-        const int t0 = sc * GCH, n = min(GCH, C - t0);
-#pragma unroll
-        for (int j = 0; j < GCH_KQ_PER; ++j) {
-            const int e = tid + j * GCR_THREADS, i = e / HS, r = e % HS;
+    const int nsub = (C + GCH_CH - 1) / GCH_CH;
+    for (int sc = 0; sc < nsub; ++sc) {
+        const int t0 = sc * GCH_CH, n = min(GCH_CH, C - t0);
+        __syncthreads();
+        for (int e = tid; e < GCH_CH * HS; e += GCR_THREADS) {
+            const int i = e / HS, r = e % HS;
             const float* row = xc + (size_t) (t0 + i) * ch;
-            kq[0][j] = i < n ? row[kh * HS + r] : 0.f;
-            kq[1][j] = i < n ? row[nk * HS + kh * HS + r] : 0.f;
+            qs[i][r] = i < n ? row[kh * HS + r] : 0.f;
+            ks[i][r] = i < n ? row[nk * HS + kh * HS + r] : 0.f;
         }
-#pragma unroll
-        for (int j = 0; j < GCH_V_PER; ++j) {
-            const int e = tid + j * GCR_THREADS, i = e / GCB, c = e % GCB;
-            vr[j] = i < n ? xc[(size_t) (t0 + i) * ch + 2 * nk * HS + lv * HS + c0 + c] : 0.f;
+        for (int e = tid; e < GCH_CH * GCB; e += GCR_THREADS) {
+            const int i = e / GCB, c = e % GCB;
+            vv[e] = i < n ? xc[(size_t) (t0 + i) * ch + 2 * nk * HS + lv * HS + c0 + c] : 0.f;
         }
         const float* pg = prep + ((size_t) sc * nv + lv) * GCH_PREP_FLOATS;
-#pragma unroll
-        for (int j = 0; j < GCH_PRE_PER; ++j) {
-            const int e = tid + j * GCR_THREADS;
-            pr[j] = e < GCH_PREP_FLOATS ? pg[e] : 0.f;
-        }
-    };
-    fetch(0);
-    for (int sc = 0; sc < nsub; ++sc) {
-        const int t0 = sc * GCH, n = min(GCH, C - t0);
-        __syncthreads();   // the last sub-chunk's reads are done
-#pragma unroll
-        for (int j = 0; j < GCH_KQ_PER; ++j) {
-            const int e = tid + j * GCR_THREADS;
-            qs[e / HS][e % HS] = kq[0][j];
-            ks[e / HS][e % HS] = kq[1][j];
-        }
-#pragma unroll
-        for (int j = 0; j < GCH_V_PER; ++j) vv[tid + j * GCR_THREADS] = vr[j];
-#pragma unroll
-        for (int j = 0; j < GCH_PRE_PER; ++j)
-            if (tid + j * GCR_THREADS < GCH_PREP_FLOATS) pre[tid + j * GCR_THREADS] = pr[j];
+        for (int e = tid; e < GCH_PREP_FLOATS; e += GCR_THREADS) pre[e] = pg[e];
         __syncthreads();
-        if (sc + 1 < nsub) fetch(sc + 1);   // in flight while this one computes
         const float* T = pre;
-        const float* P = pre + GCH * GCH;
-        const float* G = pre + 2 * GCH * GCH;
-        const float* dec = G + GCH;
-        const float* B = dec + GCH;
-        const float glast = B[GCH];
-        // W = K S, Y = Q S: each thread 2 rows x 4 columns of both over half of the key dimension (half 1's partial
-        // sums through rr / yy, half 0 adds them); then R = b (v - G W)
+        const float* P = pre + GCH_CH * GCH_CH;
+        const float* G = pre + 2 * GCH_CH * GCH_CH;
+        const float* dec = G + GCH_CH;
+        const float* B = dec + GCH_CH;
+        const float glast = B[GCH_CH];
         {
-            const int half = tid / (GCR_THREADS / 2), t7 = tid % (GCR_THREADS / 2), i0 = (t7 / GCR_CG) * 2, cc = (t7 % GCR_CG) * 4;
-            float w[2][4] = {}, y[2][4] = {};
+            constexpr int RP = (GCH_CH * GCB) / ((GCR_THREADS / 2) * 4);
+            static_assert(RP >= 1 && GCH_CH * GCB == (GCR_THREADS / 2) * RP * 4, "even W/Y tiles");
+            const int half = tid / (GCR_THREADS / 2), t7 = tid % (GCR_THREADS / 2), i0 = (t7 / GCR_CG) * RP, cc = (t7 % GCR_CG) * 4;
+            float w[RP][4] = {}, y[RP][4] = {};
 #pragma unroll 4
             for (int r = half * (HS / 2); r < (half + 1) * (HS / 2); ++r) {
                 const float4 s = *reinterpret_cast<const float4*>(ss + r * GCB + cc);
                 const float sv[4] = {s.x, s.y, s.z, s.w};
 #pragma unroll
-                for (int a = 0; a < 2; ++a) {
+                for (int a = 0; a < RP; ++a) {
                     const float k = ks[i0 + a][r], q = qs[i0 + a][r];
 #pragma unroll
                     for (int b = 0; b < 4; ++b) w[a][b] = fmaf(k, sv[b], w[a][b]), y[a][b] = fmaf(q, sv[b], y[a][b]);
@@ -338,14 +317,14 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
             }
             if (half) {
 #pragma unroll
-                for (int a = 0; a < 2; ++a)
+                for (int a = 0; a < RP; ++a)
 #pragma unroll
                     for (int b = 0; b < 4; ++b) rr[(i0 + a) * GCB + cc + b] = w[a][b], yy[(i0 + a) * GCB + cc + b] = y[a][b];
             }
             __syncthreads();
             if (!half) {
 #pragma unroll
-                for (int a = 0; a < 2; ++a)
+                for (int a = 0; a < RP; ++a)
 #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const int e = (i0 + a) * GCB + cc + b;
@@ -355,30 +334,27 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
             }
         }
         __syncthreads();
-        // U = T R (T lower-triangular): each thread column tid % GCB, rows tid / GCB + 8 h
         {
             const int c = tid % GCB;
 #pragma unroll
-            for (int h = 0; h < GCH * GCB / GCR_THREADS; ++h) {
+            for (int h = 0; h < GCH_CH * GCB / GCR_THREADS; ++h) {
                 const int i = tid / GCB + h * (GCR_THREADS / GCB);
                 float u = 0.f;
-                for (int m = 0; m <= i; ++m) u = fmaf(T[i * GCH + m], rr[m * GCB + c], u);
+                for (int m = 0; m <= i; ++m) u = fmaf(T[i * GCH_CH + m], rr[m * GCB + c], u);
                 uu[i * GCB + c] = u;
             }
         }
         __syncthreads();
-        // o = scale (G Y + P U)
         {
             const int c = tid % GCB;
 #pragma unroll
-            for (int h = 0; h < GCH * GCB / GCR_THREADS; ++h) {
+            for (int h = 0; h < GCH_CH * GCB / GCR_THREADS; ++h) {
                 const int t = tid / GCB + h * (GCR_THREADS / GCB);
                 float o = G[t] * yy[t * GCB + c];
-                for (int i = 0; i <= t; ++i) o = fmaf(P[t * GCH + i], uu[i * GCB + c], o);
+                for (int i = 0; i <= t; ++i) o = fmaf(P[t * GCH_CH + i], uu[i * GCB + c], o);
                 if (t < n) y32[(size_t) (t0 + t) * nv * HS + lv * HS + c0 + c] = o * scale;
             }
         }
-        // S = G_last S + K^T (decay U): each thread 4 rows x 4 columns of the state
         {
             const int r0 = (tid / GCR_CG) * 4, cc = (tid % GCR_CG) * 4;
             float s[4][4];
@@ -388,7 +364,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
                 s[a][0] = glast * v.x, s[a][1] = glast * v.y, s[a][2] = glast * v.z, s[a][3] = glast * v.w;
             }
 #pragma unroll 4
-            for (int i = 0; i < GCH; ++i) {
+            for (int i = 0; i < GCH_CH; ++i) {
                 const float4 u = *reinterpret_cast<const float4*>(uu + i * GCB + cc);
                 const float uv[4] = {u.x, u.y, u.z, u.w}, d = dec[i];
 #pragma unroll

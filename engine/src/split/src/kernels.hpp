@@ -152,27 +152,43 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
 #else
-constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = 13;   // slots: 12 attention layers + the draft layer
+constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = (NL + 3) / 4 + 1;   // NL / 4 attention layers + the draft layer
+// (Qwen4-35B-A3B: 40 / 4 + 1 = 11; Flash-Next: 48 / 4 + 1 = 13)
 #endif
 static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards");
+// the draft layer's own KV window constant (full-context MTP in production; window code kept dormant with base 0).
+constexpr int MTP_KV_POS = 524288;
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
 constexpr int KV8_GROUP = 32;
-bool kv_q8();
+bool kv_q8();       // K rows are int8 (int8 or k8v4; FNX_KV8=0: f16)
+bool kv_k8v4();     // K int8 + V rotated q4_0 (FNX_KV=k8v4)
 __host__ __device__ inline int kvp_rows(int) { return KVP_BLOCKS / NCARD * 4; }
-// halves of one layer's K (or V) rows in a page, with their scales when int8
+// halves of one layer's K rows in a page, with their scales when int8
 inline size_t kvp_rows_halves(int card, bool q8) {
     return q8 ? (size_t) kvp_rows(card) * NKVH * HD / 2 + (size_t) kvp_rows(card) * NKVH * HD / KV8_GROUP
               : (size_t) kvp_rows(card) * NKVH * HD;
 }
-inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
-inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
-inline size_t kvp_slot(int card) { return kvp_slot(card, kv_q8()); }
-inline size_t kvp_page(int card) { return kvp_page(card, kv_q8()); }
+inline size_t kvp_k_halves(int card, bool q8) { return kvp_rows_halves(card, q8); }
+// halves of one layer's V rows in a page: f16/int8 as K, or 8 q4_0 blocks (18 bytes) per 32 values
+inline size_t kvp_v_halves(int card, bool q8, bool k8v4) {
+    if (k8v4) return (size_t) kvp_rows(card) * NKVH * (HD / 32) * 9;
+    return kvp_rows_halves(card, q8);
+}
+inline size_t kvp_slot_fmt(int card, bool q8, bool k8v4) {
+    return kvp_k_halves(card, q8) + kvp_v_halves(card, q8, k8v4) + (size_t) KVP_BLOCKS * 128;   // halves
+}
+inline size_t kvp_slot(int card, bool q8) { return kvp_slot_fmt(card, q8, false); }
+inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }
+inline size_t kvp_slot(int card) { return kvp_slot_fmt(card, kv_q8(), kv_k8v4()); }
+// full-context MTP (production): the pool holds all KVP_SLOTS layers, the draft layer is the last slot
+inline size_t kvp_page(int card) { return (size_t) KVP_SLOTS * kvp_slot(card); }
 struct KvPages {
     const int* pt = nullptr;   // device: logical page -> physical page
     size_t page = 0;           // halves per page (kvp_page of the card)
     int rows = 0;              // local rows per page (kvp_rows of the card)
-    int q8 = 0;                // the rows are int8 (kv_q8)
+    int q8 = 0;                // K rows are int8 (kv_q8)
+    int k8v4 = 0;              // V rows are rotated q4_0 (kv_k8v4)
+    int base = 0;              // first position of the window (MTP draft; 0 for the main layers)
 };
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {
@@ -185,6 +201,10 @@ __device__ __forceinline__ size_t kvq_row(const KvPages& g, int r) {
 }
 __device__ __forceinline__ size_t kvq_scale(const KvPages& g, int r) {
     return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * NKVH * HD / 2 + (size_t) (r % g.rows) * NKVH * HD / KV8_GROUP;
+}
+// k8v4 V rows: byte offset from the layer's V pointer; a row holds NKVH heads of 8 q4_0 blocks (18 B each)
+__device__ __forceinline__ size_t kvq4_row(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page * 2 + (size_t) (r % g.rows) * NKVH * (HD / 32) * 18;
 }
 __device__ __forceinline__ size_t kvp_block(const KvPages& g, int b) {
     return (size_t) g.pt[b / KVP_BLOCKS] * g.page + (size_t) (b % KVP_BLOCKS) * 128;
@@ -218,6 +238,12 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
 // the scores and the selection of rows whose query is in q
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st);
+// the two halves of qsa_select, exposed so the prompt path can time them separately (same kernels, same order)
+void qsa_score(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int max_pools, const int* pos0, int T, void* st);
+void qsa_pick(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st);
+int qsa_pkt_ints();
+void qsa_pick_dual(const float* scores, int* cells, int* n_cells, int* pkt, int max_pools, const int* pos0, int T, int card, void* st);
+void qsa_unpack(const int* pkt, int* cells, int* n_cells, int T, void* st);
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st);

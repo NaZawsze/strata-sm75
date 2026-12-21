@@ -58,7 +58,11 @@ struct CardBuf {
     uint16_t* pool = nullptr;        // the paged K/V pool (kernels.hpp): n_pages pages of KVP_PAGE halves
     int n_pages = 0;
     int* pt = nullptr;               // the page table (device)
+    uint16_t* mtp_pool = nullptr;    // the draft layer's own MTP_KV_POS-position pool
+    int mtp_pages = 0;
+    int* mtp_pt = nullptr;           // its ring page table (device)
     KvPages pg;
+    KvPages mtp_pg;                  // the draft layer's pages (separate pool, windowed)
     // QSA per attention layer (and the draft layer's): the raw-key ring and the pooled keys (f16); shared scratch
     std::vector<uint16_t*> qsa_ring, qsa_pooled;
     uint16_t *mtp_qsa_ring = nullptr, *mtp_qsa_pooled = nullptr;

@@ -297,6 +297,21 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // ---------------------------------------------------------------- per-card buffers
 // the chunk sums on the copy engines: f16 rows (parts of the chunk's rows, one a card), two sets by the sum's parity,
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
+enum PfProfTag {
+    PP_START, PP_UPLOAD, PP_WAIT_RF, PP_WAIT_RA, PP_HC_READ, PP_HC_SWAP, PP_PLE,
+    PP_GDN_QKVZ, PP_GDN_AB, PP_GDN_CORE, PP_GDN_OUT,
+    PP_ATT_MERGE, PP_ATT_WO, PP_ATT_WQ, PP_ATT_WKV, PP_ATT_PREP, PP_IDX_PROJ, PP_QSA_INDEX, PP_QSA_SCORE, PP_QSA_PICK, PP_ATT_COMPUTE,
+    PP_FFN_HC, PP_FFN_QUANT, PP_ROUTER, PP_ROUTE_FILL, PP_MOE_EXPERT, PP_SHARED,
+    PP_DRAFT_SRC, PP_DRAFT, PP_RING_LAUNCH, PP_NTAGS
+};
+static const char* const pf_prof_names[PP_NTAGS] = {
+    "start", "upload", "wait_rf", "wait_ra", "hc_read", "hc_swap", "ple",
+    "gdn_qkvz", "gdn_ab", "gdn_core", "gdn_out",
+    "att_merge", "att_wo", "att_wq", "att_wkv", "att_prep", "idx_proj", "qsa_index", "qsa_score", "qsa_pick", "att_compute",
+    "ffn_hc", "ffn_quant", "router", "route_fill", "moe_expert", "shared",
+    "draft_src", "draft", "ring_launch"
+};
+
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
     __half *send, *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
@@ -385,6 +400,15 @@ struct Engine::Pf {
     int *cells, *ncells;
     float* scores;                    // QSA scores of a group's rows
     int qsa_pf_rows = 256;            // a group's rows for QSA's block selection (FNX_PF_QSA_ROWS, a multiple of MAXT)
+    bool qsa_split = false;           // FNX_PF_QSA_SPLIT (2 cards): split QSA score+pick across cards and exchange peer block IDs
+    int *qsa_send = nullptr, *qsa_recv = nullptr;
+    int* qsa_in[Engine::PF_PASS] = {};
+    int* nqsa_in[Engine::PF_PASS] = {};
+    unsigned* qsa_flags = nullptr;
+    unsigned* nqsa_flags = nullptr;
+    unsigned qsa_seq = 0;
+    cudaStream_t qsa_st = nullptr;
+    cudaEvent_t ev_qsa_send = nullptr, ev_qsa_done = nullptr;
     float *ple_emb, *ple_key, *ple_val, *ple_tmp;
     int* ctl;                         // [1 + chunk rows / MAXT][2]: the chunk's (position, tag), then each group's
     Ring ring;
@@ -456,6 +480,8 @@ struct Engine::Pf {
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
+    // FNX_PF_PROF: per-pass stage timeline events (main stream and ring stream), created once and reused
+    std::vector<cudaEvent_t> prof_ev, prof_ring_ev;
 };
 
 namespace {
@@ -846,6 +872,10 @@ void Engine::pf_seq_reset(unsigned start) {
             std::memset(p.rg_flags, 0, 16 * sizeof(unsigned));
             p.hg_seq = p.rg_seq = 0;
         }
+        if (p.qsa_split) {
+            std::memset(p.qsa_flags, 0, (size_t) p.pass * sizeof(unsigned));
+            p.qsa_seq = 0;
+        }
         p.seq = p.att_seq[0] = p.att_seq[1] = start;
     }
     for (CardBuf* b : cb_) { ckc(cudaSetDevice(b->dev), "set"); ckc(cudaDeviceSynchronize(), "prompt sequence reset sync"); }
@@ -901,6 +931,8 @@ void Engine::prefill_alloc() {
                 p->qsa_pf_rows = (int) v;
             }
             p->scores = a.take<float>((size_t) std::max(attn_rows(), p->qsa_pf_rows) * (max_ctx_ / 4));
+            p->qsa_send = reinterpret_cast<int*>(p->yidx);
+            p->qsa_recv = p->qsa_send + (size_t) (pf_c_ / 2 + MAXT) * qsa_pkt_ints();
             p->apart[0] = a.take<float>(NCARD * attn_prompt_block_floats(pf_c_));
         };
         auto rec_set = [&](Arena& a) {
@@ -1141,6 +1173,20 @@ void Engine::prefill_alloc() {
                     own_event(*e);
                 }
         }
+#if !FNX_HIP
+        p->qsa_split = NCARD == 2 && p->overlap && !p->ring_sm && !p->attn_dec && env_int("FNX_PF_QSA_SPLIT", 1) != 0;
+#endif
+        if (p->qsa_split) {
+            const size_t qshare = (size_t) (pf_c_ / 2 + MAXT) * qsa_pkt_ints();
+            for (int k = 0; k < p->pass; ++k) p->qsa_in[k] = hpalloc<int>(qshare);
+            p->qsa_flags = hpalloc<unsigned>((size_t) p->pass);
+            ckc(cudaStreamCreateWithFlags(&p->qsa_st, cudaStreamNonBlocking), "qsa stream");
+            own_stream(p->qsa_st);
+            ckc(cudaEventCreateWithFlags(&p->ev_qsa_send, cudaEventDisableTiming), "qsa event");
+            own_event(p->ev_qsa_send);
+            ckc(cudaEventCreateWithFlags(&p->ev_qsa_done, cudaEventDisableTiming), "qsa done event");
+            own_event(p->ev_qsa_done);
+        }
         p->alloc_bytes = pf_card_bytes;
         pf_[c] = p;
         if (env_flag("FNX_PF_TIMING"))
@@ -1193,6 +1239,10 @@ void Engine::prefill_alloc() {
             for (int k = 0; k < 2; ++k) p.nhg_in[k] = n.hg_in[k], p.nhg_flags[k] = n.hg_flags[k];
             for (int k = 0; k < 2; ++k) p.nrg_in[k] = n.rg_in[k];
             p.nrg_flags = n.rg_flags;
+        }
+        if (p.qsa_split) {
+            for (int k = 0; k < p.pass; ++k) p.nqsa_in[k] = n.qsa_in[k];
+            p.nqsa_flags = n.qsa_flags;
         }
         for (int d = 0; d < NCARD; ++d) {
             r.pflags[d] = pf_[d]->ring_ce.flags;
@@ -1288,11 +1338,11 @@ void Engine::prefill_draft(int C, int set) {
         } else {
             pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
         }
-        qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+        qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.mtp_pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
         pf_dense(p, L.wk.s, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s);
         pf_dense(p, L.wv.s, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s);
         attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
-        kv_append(p.k, p.v, b.mtp_kc, b.mtp_vc, b.pg, b.att_ring.card, C, p.ctl, s);
+        kv_append(p.k, p.v, b.mtp_kc, b.mtp_vc, b.mtp_pg, b.att_ring.card, C, p.ctl, s);
         ckc(cudaGetLastError(), "draft layer (prompt)");
     }
 }
@@ -1431,6 +1481,39 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
 #endif
     };
+    // FNX_PF_PROF: env-gated per-pass stage timing on each card's main stream (plus the async ring stream)
+    static const bool prof_on = env_flag("FNX_PF_PROF");
+    std::vector<int> prof_tags[NCARD];
+    int prof_ring_n[NCARD] = {};
+    if (prof_on) {
+        for (int c = 0; c < NCARD; ++c) {
+            Pf& p = *pf_[c];
+            ckc(cudaSetDevice(cb_[c]->dev), "set");
+            if (p.prof_ev.empty()) {
+                p.prof_ev.resize(4096);
+                for (auto& e : p.prof_ev) ckc(cudaEventCreate(&e), "prof event");
+                p.prof_ring_ev.resize(1024);
+                for (auto& e : p.prof_ring_ev) ckc(cudaEventCreate(&e), "prof ring event");
+            }
+            prof_tags[c].reserve(4096);
+        }
+    }
+    auto mark = [&](int c, int tag) {
+        if (!prof_on) return;
+        Pf& p = *pf_[c];
+        const int i = (int) prof_tags[c].size();
+        if (i >= (int) p.prof_ev.size()) {
+            const size_t old = p.prof_ev.size(), nw = old ? old * 2 : 4096;
+            p.prof_ev.resize(nw);
+            for (size_t k = old; k < nw; ++k) ckc(cudaEventCreate(&p.prof_ev[k]), "prof event");
+        }
+        prof_tags[c].push_back(tag);
+        ckc(cudaEventRecord(p.prof_ev[i], cb_[c]->st), "prof event");
+    };
+    auto mark_all = [&](int tag) {
+        if (!prof_on) return;
+        each([&](int c, CardBuf&, const CardW&, Pf&) { mark(c, tag); });
+    };
     // the chunk that runs: its rows, groups and buffers
     int C = 0, ng = 0, set = 0;
     // FNX_PF_HCSPLIT: this pass's hyper-connection reads are split between the cards (every chunk of the pass long enough to be worth it)
@@ -1501,6 +1584,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
     };
+    mark_all(PP_START);
     for (int j = 0; j < nk; ++j) {
         use(j);
         each([&](int, CardBuf& b, const CardW&, Pf& p) {
@@ -1511,6 +1595,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         });
     }
     if (staging) stage_in(0);
+    mark_all(PP_UPLOAD);
     const auto t_up = std::chrono::steady_clock::now();
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
@@ -1520,9 +1605,23 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (m) k_pfr_addend<<<grid_for((size_t) rows * N), 256, 0, b.st>>>(x, m->part, m->topw, m->logits, rows);
         ckc(cudaEventRecord(p.ev_go[j], b.st), "ring go");
         ckc(cudaStreamWaitEvent(p.ring_st, p.ev_go[j], 0), "ring go");
+        if (prof_on) {
+            const int i = prof_ring_n[c];
+            if (2 * i + 1 >= (int) p.prof_ring_ev.size()) {
+                const size_t old = p.prof_ring_ev.size(), nw = old ? old * 2 : 1024;
+                p.prof_ring_ev.resize(nw);
+                for (size_t k = old; k < nw; ++k) ckc(cudaEventCreate(&p.prof_ring_ev[k]), "prof ring event");
+            }
+            ckc(cudaEventRecord(p.prof_ring_ev[2 * i], p.ring_st), "prof ring begin");
+        }
         pf_ring(p, c, x, rows, nullptr, b.ring.err, p.ring_st, own);
         if (p.rccl) p.post.push_back([&p, done] { ckc(cudaEventRecord(done, p.ring_st), "ring done"); });   // after the sum's conversion, once the group is closed
         else ckc(cudaEventRecord(done, p.ring_st), "ring done");
+        if (prof_on) {
+            const int i = prof_ring_n[c];
+            ckc(cudaEventRecord(p.prof_ring_ev[2 * i + 1], p.ring_st), "prof ring end");
+            ++prof_ring_n[c];
+        }
     };
     // with the overlap an attention chunk's merge (then wo and its sum) waits until the next chunk's hc read is issued,
     // its exchange crossing the links meanwhile; the layer's last chunk finishes after the layer's chunks
@@ -1531,8 +1630,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (j < 0) return;
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st);
+        mark(c, PP_ATT_MERGE);
         pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
-        if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, hs && l >= PLE_LAYER);   // the last layer's sum: unused
+        mark(c, PP_ATT_WO);
+        if (l < NL - 1 || mtp_) {
+            ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, hs && l >= PLE_LAYER);   // the last layer's sum: unused
+            mark(c, PP_RING_LAUNCH);
+        }
     };
     // FNX_PF_HCSPLIT: layer l's attention half (half 0) or FFN half (1) reads its hyper-connection on this card's rows of chunk j (use(j) done) and starts the
     // swap of the resulting `mixed` rows; the half's heavy part waits for the swap (ev_ag). The sum that feeds a split read is a reduce-scatter only (ring_async's
@@ -1549,11 +1653,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             __half* mh = p.hf16 ? p.mixhk[j] : nullptr;
             if (half == 0) {
                 ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
+                mark(c, PP_WAIT_RF);
                 for (int q = 0; q < nq; ++q) pf_hc_read_rows(p, p.R, p.bo_f, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed, p.inj_a, Q0(q), QN(q), s, mh);
             } else {
                 ckc(cudaStreamWaitEvent(s, p.ev_ra[j], 0), "attention sum");
+                mark(c, PP_WAIT_RA);
                 for (int q = 0; q < nq; ++q) pf_hc_read_rows(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, Q0(q), QN(q), s, mh);
             }
+            mark(c, PP_HC_READ);
             ckc(cudaEventRecord(p.ev_hc[j], s), "hc event");
             ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hc[j], 0), "hc wait");
             const unsigned sq = ++p.hg_seq;
@@ -1575,7 +1682,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             auto Q0 = [&](int q) { return hs_full == 2 ? q * (C / 2) : r0; };
             auto QN = [&](int q) { return hs_full == 2 ? (q == 0 ? C / 2 : C - C / 2) : nr; };
             ckc(cudaStreamWaitEvent(s, p.ev_ra[j], 0), "attention sum");
+            mark(c, PP_WAIT_RA);
             for (int q = 0; q < nq; ++q) pf_hc_read_rows(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, Q0(q), QN(q), s);
+            mark(c, PP_DRAFT_SRC);
             ckc(cudaEventRecord(p.ev_hc[j], s), "hc event");
             ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hc[j], 0), "hc wait");
             const unsigned sq = ++p.rg_seq;
@@ -1629,8 +1738,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
-                if (sa) swap_join(b, p, j);
-                else if (pending && p.overlap) ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
+                if (sa) { swap_join(b, p, j); mark(c, PP_HC_SWAP); }
+                else if (pending && p.overlap) { ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum"); mark(c, PP_WAIT_RF); }
                 bool apply = pending;
                 if (!sa && l == PLE_LAYER) {
                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
@@ -1644,66 +1753,118 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         ple_post(p.R + (size_t) r0 * D, p.ple_key + (size_t) r0 * D, p.ple_val + (size_t) r0 * N, w.ple_norm_key,
                                  w.ple_norm_query, w.ple_norm_conv, w.ple_conv, b.ple_hist, b.ple_hsnap, Tg, eps, s, p.ple_tmp);
                     }
+                    mark(c, PP_PLE);
                 }
-                if (!sa)
+                if (!sa) {
                     pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
                                p.inj_a, C, s);
+                    mark(c, PP_HC_READ);
+                }
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
+                    mark(c, PP_GDN_QKVZ);
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
+                    mark(c, PP_GDN_AB);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
+                    mark(c, PP_GDN_CORE);
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
+                    mark(c, PP_GDN_OUT);
                 } else {
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
+                    mark(c, PP_ATT_WQ);
                     pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
                     pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
+                    mark(c, PP_ATT_WKV);
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
                     kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
+                    mark(c, PP_ATT_PREP);
                     // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100)
                     k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
                     k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
                     pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+                    mark(c, PP_IDX_PROJ);
                     qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+                    mark(c, PP_QSA_INDEX);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
                     const int AR = p.attn_dec ? attn_rows() : p.qsa_pf_rows;
-                    for (int g = 0; g * AR < C; ++g) {
-                        const int r0 = g * AR, Tg = std::min(AR, C - r0);
-                        const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
-                        qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
-                                   p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
-                        if (!p.attn_dec) continue;
-                        attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
-                             (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
-                             p.ncells + r0);
+                    if (p.qsa_split && C >= 64) {
+                        const int C0 = ((C / 2) / MAXT) * MAXT;
+                        const int own_r0 = c == 0 ? 0 : C0, own_n = c == 0 ? C0 : C - C0;
+                        const int peer_r0 = c == 0 ? C0 : 0, peer_n = c == 0 ? C - C0 : C0;
+                        const int qset = j;
+                        const unsigned qseq = ++p.qsa_seq;
+                        for (int g = 0; g * AR < own_n; ++g) {
+                            const int r0 = own_r0 + g * AR, Tg = std::min(AR, own_n - g * AR);
+                            const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
+                            qsa_score(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, max_ctx_ / 4, gctl, Tg, s);
+                            mark(c, PP_QSA_SCORE);
+                            qsa_pick_dual(p.scores, p.cells + (size_t) r0 * qsa_maxsel(), p.ncells + r0,
+                                          p.qsa_send + (size_t) (g * AR) * qsa_pkt_ints(), max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                            mark(c, PP_QSA_PICK);
+                        }
+                        ckc(cudaEventRecord(p.ev_qsa_send, s), "qsa send");
+                        ckc(cudaStreamWaitEvent(p.qsa_st, p.ev_qsa_send, 0), "qsa send");
+                        ckc(cudaMemcpyAsync(p.nqsa_in[qset], p.qsa_send, (size_t) own_n * qsa_pkt_ints() * sizeof(int), cudaMemcpyDefault, p.qsa_st),
+                            "qsa send copy");
+                        ckc(cudaEventRecord(p.ev_qsa_done, p.qsa_st), "qsa send done");
+                        cud(cuStreamWriteValue32((CUstream) p.qsa_st, (CUdeviceptr) (p.nqsa_flags + qset), qseq, 0), "qsa send flag");
+                        cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (p.qsa_flags + qset), qseq, CU_STREAM_WAIT_VALUE_GEQ), "qsa recv wait");
+                        ckc(cudaMemcpyAsync(p.qsa_recv, p.qsa_in[qset], (size_t) peer_n * qsa_pkt_ints() * sizeof(int), cudaMemcpyDefault, s),
+                            "qsa recv copy");
+                        qsa_unpack(p.qsa_recv, p.cells + (size_t) peer_r0 * qsa_maxsel(), p.ncells + peer_r0, peer_n, s);
+                        ckc(cudaStreamWaitEvent(s, p.ev_qsa_done, 0), "qsa yidx reuse");
+                        mark(c, PP_QSA_PICK);
+                    } else {
+                        for (int g = 0; g * AR < C; ++g) {
+                            const int r0 = g * AR, Tg = std::min(AR, C - r0);
+                            const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
+                            qsa_score(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, max_ctx_ / 4, gctl, Tg, s);
+                            mark(c, PP_QSA_SCORE);
+                            qsa_pick(p.scores, p.cells + (size_t) r0 * qsa_maxsel(), p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                            mark(c, PP_QSA_PICK);
+                            if (!p.attn_dec) continue;
+                            attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
+                                 (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
+                                 p.ncells + r0);
+                        }
                     }
                     if (!p.attn_dec && p.overlap) {
                         pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, j & 1, s);   // merged by finish_att
                         p.att_pend = j, p.att_pend_rows = C;
+                        mark(c, PP_ATT_COMPUTE);
                     } else {
                         if (!p.attn_dec) pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
+                        mark(c, PP_ATT_COMPUTE);
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
+                        mark(c, PP_ATT_WO);
                     }
                 }
             });
             if (l == NL - 1 && !mtp_) continue;   // the last layer's FFN half changes no state
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+                bool launched = true;
                 if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
                 else if (p.overlap) {
                     if (!is_attn(l) || p.attn_dec) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, hs && l >= PLE_LAYER);   // else finish_att's
+                    else launched = false;
                 } else pf_ring(p, c, p.bo_a, C, nullptr, b.ring.err, b.st);
+                if (launched) mark(c, PP_RING_LAUNCH);
             });
         }
         if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });   // the last chunk
         if (l == NL - 1 && !mtp_) continue;
         for (int j = 0; j < nk; ++j) {
             use(j);
-            each([&](int, CardBuf& b, const CardW&, Pf& p) {
-                if (p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_ra[j], 0), "attention sum");
+            each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+                if (p.overlap) {
+                    ckc(cudaStreamWaitEvent(b.st, p.ev_ra[j], 0), "attention sum");
+                    mark(c, PP_WAIT_RA);
+                }
             });
             const bool sf = hs && l >= PLE_LAYER;   // this half's read is split
             if (sf && j == 0) {
@@ -1717,14 +1878,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             if (l == NL - 1 && sf) continue;   // read and swap issued above
             if (l == NL - 1) {
                 // the draft layer's source: R with the last attention write folded in, as a window's FFN-half read leaves it
-                each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+                each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
                     pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, b.st);
+                    mark(c, PP_DRAFT_SRC);
                 });
                 continue;
             }
             // ---- FFN half
-            each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+            each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
                 const int P = C * TOPK, ffs = w.ff1 - w.ff0;
@@ -1735,14 +1897,20 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 if (sf) swap_join(b, p, j);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
-                if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
+                mark(c, sf ? PP_HC_SWAP : PP_FFN_HC);
+                if (p.moe_q8) {
+                    quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
+                    mark(c, PP_FFN_QUANT);
+                }
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                mark(c, PP_ROUTER);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
                 if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                 k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                mark(c, PP_ROUTE_FILL);
                 if (p.moe_q8) {
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
@@ -1751,12 +1919,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
                     moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                 }
+                mark(c, PP_MOE_EXPERT);
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part
                 pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                 k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
                 k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
                 pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+                mark(c, PP_SHARED);
                 ckc(cudaGetLastError(), "ffn");
             });
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
@@ -1767,6 +1937,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (p.ring_sm) ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * l + 1, b.st, m);
                 else if (p.overlap) ring_async(c, b, p, p.bo_f, &m, j, p.ev_rf[j], C, hs && l >= PLE_LAYER);
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
+                mark(c, PP_RING_LAUNCH);
             });
         }
     }
@@ -1778,6 +1949,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             if (hs)
                 each([&](int, CardBuf& b, const CardW&, Pf& p) { ckc(cudaStreamWaitEvent(b.st, p.ev_rg[j], 0), "R swap"); });
             prefill_draft(C, set);
+            if (prof_on)
+                each([&](int c, CardBuf&, const CardW&, Pf&) { mark(c, PP_DRAFT); });
         }
     if (hs && mtp_ && draft8)
         for (int j = 0; j < nk; ++j)
@@ -1828,6 +2001,37 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     }
 #endif
+    if (prof_on) {
+        std::vector<double> sums(PP_NTAGS, 0.0);
+        for (int c = 0; c < NCARD; ++c) {
+            Pf& p = *pf_[c];
+            ckc(cudaSetDevice(cb_[c]->dev), "set");
+            ckc(cudaDeviceSynchronize(), "prof sync");
+            const auto& tags = prof_tags[c];
+            std::fill(sums.begin(), sums.end(), 0.0);
+            for (size_t i = 1; i < tags.size(); ++i) {
+                float ms = 0.f;
+                ckc(cudaEventElapsedTime(&ms, p.prof_ev[i - 1], p.prof_ev[i]), "prof elapsed");
+                sums[(size_t) tags[i]] += ms;
+            }
+            double total = 0.0, ring = 0.0;
+            if (tags.size() >= 2) {
+                float ms = 0.f;
+                ckc(cudaEventElapsedTime(&ms, p.prof_ev[0], p.prof_ev[tags.size() - 1]), "prof elapsed");
+                total = ms;
+            }
+            for (int i = 0; i < prof_ring_n[c]; ++i) {
+                float ms = 0.f;
+                ckc(cudaEventElapsedTime(&ms, p.prof_ring_ev[2 * i], p.prof_ring_ev[2 * i + 1]), "prof ring elapsed");
+                ring += ms;
+            }
+            std::fprintf(stderr, "pf_prof at %d card %d: chunks %d rows %d gpu %.1f ms ring %.1f ms (%d) |", pos_ - rows, c, nk, rows,
+                         total, ring, prof_ring_n[c]);
+            for (int t = 1; t < PP_NTAGS; ++t)
+                if (sums[(size_t) t] > 0.05) std::fprintf(stderr, " %s=%.1f", pf_prof_names[t], sums[(size_t) t]);
+            std::fprintf(stderr, "\n");
+        }
+    }
     static const bool timing = env_flag("FNX_PF_TIMING");
     if (timing) {
         std::fprintf(stderr, "prefill pass at %d: %d chunks, %d rows in %.1f ms (embed + upload %.1f ms, enqueued in %.1f ms, draft layer %.1f ms)",

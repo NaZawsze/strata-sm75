@@ -91,6 +91,22 @@ inline unsigned grid_for(size_t n) { return (unsigned) std::min<size_t>(4096, (n
 
 // the split Q8_0 layout (int8 rows, f16 scale per 32) to f16, d * q as ggml's dequantization to f16 rounds it
 static __global__ void k_q8s_f16(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n, __half* __restrict__ out) {
+    if ((n & 7u) == 0 && ((((uintptr_t) q) | ((uintptr_t) out)) & 7u) == 0) {
+        const size_t n8 = n >> 3;
+        const uint2* q8 = reinterpret_cast<const uint2*>(q);
+        uint4* o8 = reinterpret_cast<uint4*>(out);
+        for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n8; e += (size_t) gridDim.x * blockDim.x) {
+            const float df = __half2float(__ushort_as_half(__ldg(d + (e >> 2))));
+            const uint2 v = __ldg(q8 + e);
+            const int8_t* qb = reinterpret_cast<const int8_t*>(&v);
+            __half2 h[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                h[i] = __halves2half2(__float2half(df * (float) qb[2 * i]), __float2half(df * (float) qb[2 * i + 1]));
+            o8[e] = *reinterpret_cast<const uint4*>(h);
+        }
+        return;
+    }
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
         out[e] = __float2half(__half2float(__ushort_as_half(d[e / 32])) * (float) q[e]);
 }

@@ -522,6 +522,7 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     // t: the window's row; its position and pages: its lane's (lr), or the sequence's *pos0p + t
     const int s = blockIdx.x, t = blockIdx.y, kvl = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
     g = row_pages(g, lr, t);
+    const int base = g.base;   // the draft layer's 256K window start (0 for the main layers)
     // the attended positions (local indices on this card): the selection's list, or every owned one up to the row's
     const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
     const int ctx = list ? n_cells[t] : kv_owned(row_pos(lr, pos0p, t), card);
@@ -549,18 +550,37 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
         const int np = min(ATT_CH, p1 - c0);
         // the chunk's K rows into shared memory and this thread's dimension of its V rows into registers
         float vr[ATT_CH];
+        bool oldp[ATT_CH];
 #pragma unroll
         for (int pp = 0; pp < ATT_CH; ++pp) {
             const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
+            const bool old = pp >= np || (base > 0 && pos < base);
+            oldp[pp] = old;
+            if (old) {
+                kk[pp][i] = vr[pp] = 0.f;
+                continue;
+            }
+            if (g.k8v4) {
+                const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i;
+                const size_t sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
+                kk[pp][i] = reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]);
+                const uint8_t* vb = reinterpret_cast<const uint8_t*>(vc) + kvq4_row(g, pos);
+                const int b = i / 32, rem = i % 32;
+                const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(vb + (size_t) (kvl * (HD / 32) + b) * 18);
+                const float d = __half2float(__ushort_as_half(blk->d));
+                const uint8_t byte = blk->qs[rem < 16 ? rem : rem - 16];
+                vr[pp] = (float) ((rem < 16 ? (byte & 0x0F) : (byte >> 4)) - 8) * d;
+                continue;
+            }
             if (g.q8) {
                 const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
-                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
-                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                kk[pp][i] = reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]);
+                vr[pp] = reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]);
                 continue;
             }
             const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
-            kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
-            vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
+            kk[pp][i] = __half2float(kc[r]);
+            vr[pp] = __half2float(vc[r]);
         }
         __syncthreads();
         // head warp + 8 k: lane = position; its score, then the head's online-softmax step
@@ -571,7 +591,7 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
             float sacc = 0.f;
 #pragma unroll 8
             for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
-            const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
+            const float sv = (lane < np && !oldp[lane]) ? sacc * rsqrtf((float) HD) : -INFINITY;
             const float mn = fmaxf(m[k], wmax(sv));
             const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
             const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
@@ -1302,13 +1322,44 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
     ck_launch("qsa_index");
 }
 
-void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st) {
+void qsa_score(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int max_pools, const int* pos0, int T, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
+    k_idx_score_tc<<<dim3((max_pools + QSC_SPAN - 1) / QSC_SPAN, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    ck_launch("qsa_score");
+}
+int qsa_pkt_ints() { return QSA_PKT_INTS; }
+
+void qsa_pick(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    static const bool old_pick = env_flag("FNX_QSA_OLD_PICK");
+    if (old_pick) {
+        k_idx_select<false, false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    } else {
+        k_idx_select_sample<false><<<T, QSA_TS_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card);
+        k_idx_select<true, false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    }
+    ck_launch("qsa_pick");
+}
+
+void qsa_pick_dual(const float* scores, int* cells, int* n_cells, int* pkt, int max_pools, const int* pos0, int T, int card, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    k_idx_select_sample<true><<<T, QSA_TS_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, pkt);
+    k_idx_select<true, true><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, pkt);
+    ck_launch("qsa_pick_dual");
+}
+
+void qsa_unpack(const int* pkt, int* cells, int* n_cells, int T, void* st) {
+    if (T <= 0) return;
+    cudaStream_t s = (cudaStream_t) st;
+    k_qsa_unpack_pkt<<<T, 128, 0, s>>>(pkt, cells, n_cells);
+    ck_launch("qsa_unpack");
+}
+void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
+                int card, void* st) {
+    qsa_score(q, pooled, g, scores, max_pools, pos0, T, st);
+    qsa_pick(scores, cells, n_cells, max_pools, pos0, T, card, st);
     ck_launch("qsa_select");
 }
 
@@ -1324,7 +1375,7 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
     }
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, nullptr, lr);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
+    k_idx_select<false, false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
     ck_launch("qsa_select_lanes");
 }
 int qsa_rows() { return QSA_ROWS; }
@@ -1373,7 +1424,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         return;
     }
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<false, false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa");
 }
 
@@ -1430,7 +1481,7 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
-    if (i8 && g.q8) {
+    if (i8 && g.q8 && !g.k8v4) {
         static bool attr[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
@@ -1443,6 +1494,18 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
                                                                                        cells, n_cells, card, C, r0, part);
         ck_launch("attn_prompt (int8)");
         return;
+    }
+#endif
+#if !defined(__HIPCC__)
+    {
+        static bool pf_attr[64] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && !pf_attr[dev]) {
+            cudaFuncSetAttribute(k_pf_attn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
+            pf_attr[dev] = true;
+        }
     }
 #endif
     k_pf_attn<<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
@@ -1683,11 +1746,56 @@ void hc_write(float* R, const float* bo, const float* inj, int T, void* st) {
 
 namespace fnx {
 namespace {
+// k8v4's V: one 32-value group in one warp, ggml q4_0 (d = the largest |x| / -8, q = clamp(trunc(x/d + 8.5), 0, 15)).
+// This first cut stores V unrotated; the rotated form needs the output rotation in the merge kernels (follow-up).
+__device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
+    float amax = fabsf(x), mval = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        if (a > amax || (a == amax && v > mval)) amax = a, mval = v;
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const int q = __float2int_rz(x * id + 8.5f);
+    const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
+    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    byte = (uint8_t) (qc | (qhi << 4));
+    (void) lane;
+    return __half_as_ushort(__float2half_rn(d));
+}
+__device__ __forceinline__ void q4_store(uint8_t* base, size_t off, int lane, uint16_t d, uint8_t byte) {
+    block_q4_0* blk = reinterpret_cast<block_q4_0*>(base + off);
+    if (lane == 0) blk->d = d;
+    if (lane < 16) blk->qs[lane] = byte;
+}
 // row t (block y) of the window, if its position's block is this card's: both KV heads to the local index
 __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p) {
     const int t = blockIdx.y, p = *pos0p + t, j = p / 4;
     if (kv_card(j) != card) return;
     const int r = kv_local_block(j) * 4 + p % 4;
+    if (g.k8v4) {
+        // K: int8 + one f16 scale per 32 values (the same q8_0 codes as int8); V: q4_0
+        int8_t* kq = reinterpret_cast<int8_t*>(kc);
+        const size_t at = kvq_row(g, r), sc = kvq_scale(g, r);
+        for (int e = threadIdx.x; e < NKVH * HD; e += blockDim.x) {
+            const float x = k[(size_t) t * NKVH * HD + e];
+            const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+            kq[at + e] = (int8_t) roundf(x * id);
+            if ((e & 31) == 0) kc[sc + e / KV8_GROUP] = __float2half_rn(d);
+        }
+        const int lane = threadIdx.x & 31, group = threadIdx.x >> 5;
+        uint8_t* vb = reinterpret_cast<uint8_t*>(vc);
+        const size_t vbase = kvq4_row(g, r);
+        for (int h = 0; h < NKVH; ++h) {
+            const float x = v[(size_t) t * NKVH * HD + h * HD + threadIdx.x];
+            uint8_t byte;
+            const uint16_t d = q4_group(x, lane, byte);
+            q4_store(vb, vbase + (size_t) (h * (HD / 32) + group) * 18, lane, d, byte);
+        }
+        return;
+    }
     if (g.q8) {
         // a warp's 32 elements are one group: d = max |x| / 127, q = round(x / d) (llama.cpp's q8_0)
         static_assert(KV8_GROUP == 32, "a group per warp");
@@ -1736,6 +1844,19 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, co
     if (kv_card(j) != card) return;
     const int r = kv_local_block(j) * 4 + p % 4;
     __half* cache = is_k ? kc : vc;
+    if (g.k8v4) {
+        if (is_k) {
+            const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+            reinterpret_cast<int8_t*>(kc)[kvq_row(g, r) + e] = (int8_t) roundf(x * id);
+            if ((e & 31) == 0) kc[kvq_scale(g, r) + e / KV8_GROUP] = __float2half_rn(d);
+            return;
+        }
+        const int lane = threadIdx.x & 31, group = threadIdx.x >> 5;
+        uint8_t byte;
+        const uint16_t d = q4_group(x, lane, byte);
+        q4_store(reinterpret_cast<uint8_t*>(vc), kvq4_row(g, r) + (size_t) (kh * (HD / 32) + group) * 18, lane, d, byte);
+        return;
+    }
     if (g.q8) {
         static_assert(KV8_GROUP == 32 && HD % 32 == 0, "a group per warp");
         const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
@@ -1887,15 +2008,27 @@ void probe_score(const int* topi, const int* guess, int T, const int* slot_of, u
     k_probe_score<<<1, 128, 0, (cudaStream_t) st>>>(topi, guess, T, slot_of, cnt);
     ck_launch("probe_score");
 }
-// int8 K/V is prod's and the default; FNX_KV8=0: f16
-bool kv_q8() {
-    static const bool q8 = [] {
+// int8 K/V is prod's and the default; FNX_KV8=0: f16. FNX_KV=k8v4: INT8 K + rotated Q4_0 V.
+namespace {
+enum KvFmt { KV_F16 = 0, KV_INT8 = 1, KV_K8V4 = 2 };
+int kv_fmt() {
+    static const int fmt = [] {
+        const char* kv = std::getenv("FNX_KV");
+        if (kv) {
+            if (!std::strcmp(kv, "fp16") || !std::strcmp(kv, "f16") || !std::strcmp(kv, "0")) return (int) KV_F16;
+            if (!std::strcmp(kv, "int8") || !std::strcmp(kv, "1")) return (int) KV_INT8;
+            if (!std::strcmp(kv, "k8v4")) return (int) KV_K8V4;
+            throw std::runtime_error(std::string("FNX_KV: fp16, int8 or k8v4, not '") + kv + "'");
+        }
         const char* s = std::getenv("FNX_KV8");
         if (s && std::strcmp(s, "0") && std::strcmp(s, "1")) throw std::runtime_error(std::string("FNX_KV8: 0 or 1, not '") + s + "'");
-        return !s || !std::strcmp(s, "1");
+        return (!s || !std::strcmp(s, "1")) ? (int) KV_INT8 : (int) KV_F16;
     }();
-    return q8;
+    return fmt;
 }
+}  // namespace
+bool kv_q8() { return kv_fmt() != KV_F16; }
+bool kv_k8v4() { return kv_fmt() == KV_K8V4; }
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,
                                                            pos0);
@@ -2046,7 +2179,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
             cudaStreamSynchronize(s);
             cudaFree(s0), cudaFree(yr);
         }
-        k_gdn_ch_prep<<<dim3((C + GCH - 1) / GCH, nv), GCH_THREADS, 0, s>>>(xc, ab, dt, a, vmap, nk, nv, C, chw);
+        k_gdn_ch_prep<<<dim3((C + GCH_CH - 1) / GCH_CH, nv), GCH_THREADS_CH, 0, s>>>(xc, ab, dt, a, vmap, nk, nv, C, chw);
         k_gdn_ch_rec<<<nv * GCH_REC_BLOCKS_PER_HEAD, GCR_THREADS, GCH_REC_SMEM, s>>>(xc, chw, S, y32, nk, nv, vmap, C);
         if (check) {
             std::vector<float> y(ny), sn(ns);
@@ -2105,7 +2238,7 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
     }
 }
 
-size_t gdn_prompt_work_floats(int C, int nv) { return (size_t) ((C + GCH - 1) / GCH) * nv * GCH_PREP_FLOATS; }
+size_t gdn_prompt_work_floats(int C, int nv) { return (size_t) ((C + GCH_CH - 1) / GCH_CH) * nv * GCH_PREP_FLOATS; }
 }  // namespace fnx
 #endif
 
@@ -2164,7 +2297,7 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
         case T_Q4_K:
-            if (down) moe_launch<T_Q4_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            if (down) moe_down_q4k_launch(w, jobs, njobs, njobs_max, in, (float*) out, s);
             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;
         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
@@ -2235,7 +2368,7 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
         case T_Q4_K:
-            if (down) moe_launch_big<T_Q4_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            if (down) moe_down_q4k_big(w, jobs, njobs, njobs_cap, in, (float*) out, s);
             else {
                 if (w.ncols != N || w.row_a != (size_t) N / 256 * 144) throw std::runtime_error("moe gate|up q4_K: row layout");
                 k_moe_gu_q4k_big<<<dim3((w.nrows + Q4K_ROWS - 1) / Q4K_ROWS, njobs_cap), Q4K_THREADS, 0, s>>>(w, jobs, njobs,

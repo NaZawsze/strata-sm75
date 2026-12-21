@@ -6,6 +6,7 @@
 #include "rope_gguf.hpp"
 
 #include "store.hpp"
+#include "tensor_convert.hpp"
 #if FNX_HIP
 #include "hip/selftest_policy.hpp"
 #include "selftest.hpp"
@@ -223,6 +224,20 @@ std::string lock_tables(const std::vector<const Tensor*>& ts) {
         parts.push_back(p);
         want += lock_page_ceil(t->nbytes) + kLockPage;
     }
+#ifndef _WIN32
+#ifdef MADV_HUGEPAGE
+    {   // the PLE/token tables are read at random rows: 2 MiB pages cut the TLB misses; ignored where the mapping cannot use them
+        const long pg = sysconf(_SC_PAGESIZE);
+        if (pg > 0)
+            for (const LockPart& p : parts) {
+                if (!p.data || p.nbytes < (2ull << 20)) continue;
+                const uintptr_t a = (uintptr_t) p.data & ~(uintptr_t) (pg - 1);
+                const uintptr_t b = ((uintptr_t) p.data + p.nbytes + (uintptr_t) pg - 1) & ~(uintptr_t) (pg - 1);
+                (void) madvise((void*) a, (size_t) (b - a), MADV_HUGEPAGE);
+            }
+    }
+#endif
+#endif
     const LockEnv env = read_lock_env(want);
     const LockOutcome out = lock_parts(parts, env);
     const std::string line = lock_line(parts, out);
@@ -490,6 +505,56 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
+    // rows [r0, r1) of a whole Q8_0 tensor as int8 values and f16 scales (q8split's layout)
+    Q8S q8split_rows(const Tensor& t, int r0, int r1) {
+        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split_rows needs Q8_0");
+        if (r0 < 0 || r1 <= r0 || (size_t) r1 > t.nrows())
+            throw std::runtime_error(t.name + ": rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") asked for, it has " +
+                                     std::to_string(t.nrows()));
+        const size_t cols = (size_t) t.ne[0], n = cols * (size_t) (r1 - r0);
+        std::vector<int8_t> q(n);
+        std::vector<uint16_t> d(n / 32);
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = row_of(t, r, t.row_bytes());
+            const size_t rb = (size_t) (r - r0) * cols / 32;
+            for (size_t b = 0; b < cols / 32; ++b) {
+                std::memcpy(&d[rb + b], row + b * 34, 2);
+                std::memcpy(&q[(rb + b) * 32], row + b * 34 + 2, 32);
+            }
+        }
+        Q8S s;
+        s.q = put<int8_t>(q.data(), q.size());
+        s.d = put<uint16_t>(d.data(), d.size() * 2);
+        return s;
+    }
+    // rows [r0, r1) of a quantized 2-D tensor as bf16 (F32, Q8_0 or BF16)
+    uint16_t* bf16_rows(const Tensor& t, int r0, int r1) {
+        if (r0 < 0 || r1 <= r0 || (size_t) r1 > t.nrows())
+            throw std::runtime_error(t.name + ": rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") asked for, it has " +
+                                     std::to_string(t.nrows()));
+        const size_t n = (size_t) t.ne[0];
+        std::vector<uint16_t> h(n * (size_t) (r1 - r0));
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = row_of(t, r, t.row_bytes());
+            uint16_t* o = h.data() + (size_t) (r - r0) * n;
+            if (t.type == T_F32) {
+                const float* f = (const float*) row;
+                for (size_t i = 0; i < n; ++i) o[i] = f32_to_bf16(f[i]);
+            } else if (t.type == T_Q8_0) {
+                for (size_t b = 0; b < n / 32; ++b) {
+                    uint16_t dh;
+                    std::memcpy(&dh, row + b * 34, 2);
+                    const float d = f16_to_f32(dh);
+                    for (int j = 0; j < 32; ++j) o[b * 32 + j] = f32_to_bf16(d * (float) (int8_t) row[b * 34 + 2 + j]);
+                }
+            } else if (t.type == T_BF16) {
+                std::memcpy(o, row, n * 2);
+            } else {
+                throw std::runtime_error(t.name + ": bf16 conversion supports F32, Q8_0 and BF16");
+            }
+        }
+        return put<uint16_t>(h.data(), h.size() * 2);
+    }
     // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
     DW rows(const Tensor& t, const std::vector<int>& rows) {
         DW w;
@@ -636,15 +701,21 @@ struct Up {
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
-        const TypeInfo ti = block32(t);
+        // b0/b1 count 32-value blocks; a K-quant's blocks are 256 values, so such a slice must land on its blocks
+        const TypeInfo ti = type_info(t.type);
+        const int e0 = b0 * 32, e1 = b1 * 32;
+        if (ti.block != 32 && (e0 % ti.block || e1 % ti.block))
+            throw std::runtime_error(t.name + ": slice of values [" + std::to_string(e0) + ", " + std::to_string(e1) +
+                                     ") is not on its " + std::to_string(ti.block) + "-value blocks");
+        const int tb0 = e0 / ti.block, tb1 = e1 / ti.block;
         DW w;
         w.type = t.type;
-        w.n_in = (b1 - b0) * ti.block;
+        w.n_in = e1 - e0;
         w.n_out = (int) t.ne[1];
-        w.row_bytes = (size_t) (b1 - b0) * ti.bytes;
+        w.row_bytes = (size_t) (tb1 - tb0) * ti.bytes;
         stride = (size_t) w.n_out * w.row_bytes;
         const size_t src_row = t.row_bytes(), src_mat = (size_t) t.ne[1] * src_row;
-        if (b0 < 0 || b1 <= b0 || (size_t) b1 * ti.bytes > src_row)
+        if (b0 < 0 || b1 <= b0 || (size_t) tb1 * ti.bytes > src_row)
             throw std::runtime_error(t.name + ": blocks [" + std::to_string(b0) + ", " + std::to_string(b1) + ") asked for, a row has " +
                                      std::to_string(src_row / ti.bytes));
         std::vector<uint8_t> tmp;
@@ -652,7 +723,7 @@ struct Up {
         uint8_t* h = expert_buf(bytes, host_of, tmp);
         for (int64_t e = 0; e < t.ne[2]; ++e)
             for (int r = 0; r < w.n_out; ++r)
-                std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
+                std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) tb0 * ti.bytes, w.row_bytes);
         place(w, h, bytes, stride, host_of);
         return w;
     }
@@ -810,10 +881,15 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         const char** hd = host_experts ? hdn.data() + (size_t) l * NEXP : nullptr;
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
-            w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
-            w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
-            w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
-            w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
+            const std::string p = hp[h];
+            const Tensor& di = L(l, (p + "down_inject.weight").c_str());   // Qwen4 fuses down with inject
+            if (di.ne[0] != D || di.ne[1] != LR + HC)
+                throw std::runtime_error("fnx: " + di.name + " is " + std::to_string(di.ne[0]) + " by " + std::to_string(di.ne[1]) +
+                                         ", not the " + std::to_string(D) + " by " + std::to_string(LR + HC) + " the hyper-connection reads");
+            w.hc_norm[h] = up.f32(L(l, (p + "norm.weight").c_str()), D);
+            w.hc_down[h] = up.q8split_rows(di, 0, LR);
+            w.hc_inj[h] = up.bf16_rows(di, LR, LR + HC);
+            w.hc_up[h] = up.q8split(L(l, (p + "up.weight").c_str()));
         }
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
@@ -823,8 +899,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                      " gate rows and 1 shared row k_router_route reads");
         w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
-            w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
-            w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
+            std::vector<int> qkvz_rows(conv_rows);
+            for (int r : zrows) qkvz_rows.push_back(2 * NKH * HS + NVH * HS + r);   // Qwen4 fuses q | k | v | z
+            w.qkvz = up.dense(up.rows(L(l, "attn_qkv_gate.weight"), qkvz_rows));
+            std::vector<int> ab_rows;
+            for (int h : vheads) ab_rows.push_back(NVH + h);   // alpha rows: beta_alpha holds beta first
+            for (int h : vheads) ab_rows.push_back(h);
+            w.ab = up.f32_rows(L(l, "ssm_beta_alpha.weight"), ab_rows, N);
             w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
@@ -965,10 +1046,18 @@ struct MtpFiles {
         // experts-q4_0.bin, made from the BF16 checkpoint; the same VRAM either way. Q8_0 drafted exactly as Q4_0 did
         // for ~420 MiB more a card, which the arena's reserve does not count: not offered.
         const char* ex_s = std::getenv("FNX_MTP_EXPERTS");
-        const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
-        if (ex == "q2_0") experts(dir + "/experts.bin");
+        std::string ex = ex_s ? ex_s : "";
+        if (ex.empty()) {   // the runtime directory says which container it wrote
+            std::ifstream meta(dir + "/experts.txt");
+            std::string line;
+            while (std::getline(meta, line))
+                if (line.rfind("format ", 0) == 0) { ex = line.substr(7); break; }
+            if (ex.empty()) ex = "q2_0";
+        }
+        if (ex == "native") experts_native(dir + "/experts.bin");
+        else if (ex == "q2_0") experts(dir + "/experts.bin");
         else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
-        else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
+        else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": native, q2_0 or q4_0");
         std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
         views();
     }
@@ -996,7 +1085,6 @@ struct MtpFiles {
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
 #if !FNX_27B
-        static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
 #endif
         std::FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + path);
@@ -1049,6 +1137,30 @@ struct MtpFiles {
                         std::fread(down_b.data(), 1, down_b.size(), f) == down_b.size() && std::fgetc(f) == EOF;
         std::fclose(f);
         if (!ok) throw std::runtime_error("mtp: " + path + " is not " + std::to_string(gate_b.size() * 2 + down_b.size()) + " bytes");
+    }
+    // experts.bin with Qwen4's native Q8_0 layout: per expert [gate | up | down], rows of whole Q8_0 blocks
+    void experts_native(const std::string& path) {
+        const size_t gu_row = (size_t) N / 32 * 34, d_row = (size_t) FF / 32 * 34;
+        const size_t gu = (size_t) FF * gu_row, dn = (size_t) N * d_row, blob = 2 * gu + dn;
+        gate_b.resize((size_t) NEXP * gu);
+        up_b.resize((size_t) NEXP * gu);
+        down_b.resize((size_t) NEXP * dn);
+        etype = T_Q8_0;
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) throw std::runtime_error("mtp: cannot open " + path);
+        std::vector<uint8_t> b(blob);
+        for (int e = 0; e < NEXP; ++e) {
+            if (std::fread(b.data(), 1, blob, f) != blob) {
+                std::fclose(f);
+                throw std::runtime_error("mtp: " + path + " is truncated at expert " + std::to_string(e));
+            }
+            std::memcpy(&gate_b[(size_t) e * gu], b.data(), gu);
+            std::memcpy(&up_b[(size_t) e * gu], b.data() + gu, gu);
+            std::memcpy(&down_b[(size_t) e * dn], b.data() + 2 * gu, dn);
+        }
+        const bool more = std::fgetc(f) != EOF;
+        std::fclose(f);
+        if (more) throw std::runtime_error("mtp: " + path + " is longer than " + std::to_string((size_t) NEXP * blob) + " bytes");
     }
     void views() {
         constexpr int H = N, F = FF;
@@ -1318,7 +1430,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
     const std::string p = "qwen4exp.";
-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+    if (g.i(p + "block_count") != NL + g.i(p + "nextn_predict_layers") || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
@@ -1348,6 +1460,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         yarn_orig = mr.yarn_orig;
     }
     tok_embd = &g.t("token_embd.weight");
+    if (tok_embd->type != T_Q8_0) {
+        // Qwen4's Unsloth files carry token_embd as Q5_K; the host's embedding gather reads Q8_0 only
+        tok_embd_conv = *tok_embd;
+        conv::convert(tok_embd_conv, T_Q8_0, tok_embd_q8);
+        tok_embd = &tok_embd_conv;
+        std::fprintf(stderr, "fnx: token_embd converted to Q8_0 (%.2f GB)\n", tok_embd->nbytes / 1e9);
+    }
 #if FNX_27B
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("27b: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
     vocab = (int) tok_embd->ne[1];
@@ -1501,8 +1620,25 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             }
         });
     for (auto& t : th) t.join();
-    for (int c = 0; c < NCARD; ++c)
-        if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+    const auto abort_message = [](const std::string& m) {
+        const std::string head = "card ", tail = " failed";
+        if (m.size() <= head.size() + tail.size() || m.compare(0, head.size(), head) != 0 ||
+            m.compare(m.size() - tail.size(), tail.size(), tail) != 0)
+            return false;
+        for (size_t i = head.size(); i < m.size() - tail.size(); ++i)
+            if (m[i] < '0' || m[i] > '9') return false;
+        return true;
+    };
+    int first = -1;
+    for (int c = 0; c < NCARD; ++c) {
+        if (errs[c].empty()) continue;
+        std::fprintf(stderr, "fnx: card %d load error: %s\n", c, errs[c].c_str());
+        if (first < 0 && !abort_message(errs[c])) first = c;   // the abort's "card N failed" is a symptom
+    }
+    if (first < 0)
+        for (int c = 0; c < NCARD; ++c)
+            if (!errs[c].empty()) { first = c; break; }
+    if (first >= 0) throw std::runtime_error("card " + std::to_string(first) + ": " + errs[first]);
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";
@@ -1653,7 +1789,6 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

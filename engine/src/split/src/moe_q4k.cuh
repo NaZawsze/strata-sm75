@@ -153,4 +153,65 @@ void gu_q4k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int 
     }
 }
 
+
+// Q4_K routed down: one thread an output row, the card's whole FF slice (256 values) as one Q4_K block. The generic
+// k_moe_down's units are 32 columns, which a 256-value block cannot fit.
+template <typename J>
+__global__ void __launch_bounds__(256) k_moe_down_q4k(MoeW w, const J* __restrict__ jobs, const int* __restrict__ njobs,
+                                                      const float* __restrict__ gu, float* __restrict__ out) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ J jb;
+    __shared__ block_q8_1 hq[MAXT][FF_CARD_MAX / 32];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    const int ffs = w.ncols, nb = ffs / 32;
+    // four lanes a row, 64 rows a block: one thread a row left only 64 blocks for eight experts, a quarter of the
+    // card's threads; the Q4_K block's 16 sixteen-value dots are split over four lanes
+    const int l4 = threadIdx.x & 3, rr = threadIdx.x >> 2;
+    const int row = blockIdx.x * (blockDim.x / 4) + rr;
+    const bool live = row < w.nrows;
+    const int r = live ? row : 0;
+    for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
+        const int n = min(MAXT, jb.n - b0);
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int q = warp; q < n * nb; q += blockDim.x / 32) {
+            const int j = q / nb, b = q % nb;
+            const float* g = gu + (size_t) jb.y[b0 + j] * 2 * ffs;
+            const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
+            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+            const float d = amax / 127.0f;
+            hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+        }
+        __syncthreads();
+        const char* wr = moe_expert(w, jb.w) + (size_t) r * w.row_a;
+        // QI4_K / VDR = 16 sixteen-value dots a row: lane l takes every fourth one, four lanes cover all 16
+        constexpr int NDOT = qtraits<T_Q4_K>::qi / vdr_of<T_Q4_K>();
+        for (int j = 0; j < n; ++j) {
+            float s = 0.f;
+#pragma unroll
+            for (int i = l4; i < NDOT; i += 4) s += vdot<T_Q4_K>(wr, hq[j], 0, vdr_of<T_Q4_K>() * i);
+            s += __shfl_xor_sync(0xffffffffu, s, 1);
+            s += __shfl_xor_sync(0xffffffffu, s, 2);
+            if (live && l4 == 0) out[(size_t) jb.out[b0 + j] * w.nrows + row] = s;
+        }
+        __syncthreads();
+    }
+}
+
+template <typename J>
+static void moe_down_q4k(const MoeW& w, const J* jobs, const int* njobs, int njobs_max, const void* in, float* out, cudaStream_t s) {
+    if (w.ncols != 256) throw std::runtime_error("moe_down q4_K: the FF slice is " + std::to_string(w.ncols) + " values, not 256");
+    const dim3 grid((w.nrows + 63) / 64, njobs_max);
+    k_moe_down_q4k<J><<<grid, 256, 0, s>>>(w, jobs, njobs, (const float*) in, out);
+}
+
+void moe_down_q4k_launch(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out, cudaStream_t s) {
+    moe_down_q4k(w, jobs, njobs, njobs_max, in, out, s);
+}
+void moe_down_q4k_big(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_max, const void* in, float* out, cudaStream_t s) {
+    moe_down_q4k(w, jobs, njobs, njobs_max, in, out, s);
+}
+
 }  // namespace

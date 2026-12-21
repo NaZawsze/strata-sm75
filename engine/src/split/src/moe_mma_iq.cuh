@@ -18,10 +18,9 @@ __device__ __forceinline__ void mq_put32(__half* dst, const float (&f)[32]) {
     mm_store8(dst + 16, y + 8);
 }
 __device__ __forceinline__ void mq_zero32(__half* dst) {
-    float z[32];
-#pragma unroll
-    for (int i = 0; i < 32; ++i) z[i] = 0.f;
-    mq_put32(dst, z);
+    const uint4 z = make_uint4(0, 0, 0, 0);
+    uint4* p = reinterpret_cast<uint4*>(dst);
+    p[0] = z; p[1] = z; p[2] = z; p[3] = z;
 }
 
 // Q4_0 (value (nibble - 8) * d) and IQ4_NL (kvalues_iq4nl[nibble] * d): 18 bytes, low nibbles are values 0..15, high 16..31
@@ -64,9 +63,34 @@ struct MmTile4 {
 template <> struct MmTile<T_Q4_0> : MmTile4<false> {};
 template <> struct MmTile<T_IQ4_NL> : MmTile4<true> {};
 
-// IQ4_XS: 136 bytes = d (f16), scales_h (u16), scales_l[4], qs[128]; sub-block ib has 16 qs bytes at 8 + 16 ib and a 6-bit scale
+// Unpack 8 4-bit nibbles of q4 into signed int8 kvalues_iq4nl bytes (even -> .x, odd -> .y) using CUDA __byte_perm.
+__device__ __forceinline__ int2 mq_iq4nl_prmt_s8(uint32_t q4) {
+#if FNX_HIP
+    int2 r{};
+    uint8_t* px = reinterpret_cast<uint8_t*>(&r.x);
+    uint8_t* py = reinterpret_cast<uint8_t*>(&r.y);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t b = (q4 >> (8 * k)) & 0xFFu;
+        px[k] = (uint8_t) kvalues_iq4nl[b & 0xFu];
+        py[k] = (uint8_t) kvalues_iq4nl[b >> 4];
+    }
+    return r;
+#else
+    // kvalues_iq4nl[0..15] = {-127,-104,-83,-65, -49,-35,-22,-10, 1,13,25,38, 53,69,89,113}
+    constexpr uint32_t T0 = 0xBFAD9881u, T1 = 0xF6EADDCFu, T2 = 0x26190D01u, T3 = 0x71594535u;
+    const uint32_t mask = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    const uint32_t t0 = __byte_perm(__byte_perm(T0, T1, q4), __byte_perm(T2, T3, q4), mask);
+    const uint32_t qh = q4 >> 16;
+    const uint32_t t1 = __byte_perm(__byte_perm(T0, T1, qh), __byte_perm(T2, T3, qh), mask >> 16);
+    return make_int2(__byte_perm(t0, t1, 0x6420), __byte_perm(t0, t1, 0x7531));
+#endif
+}
+
+// IQ4_XS: 136 bytes = d (f16), scales_h (u16), scales_l[4], qs[128]; sub-block ib has 16 qs bytes at 8 + 16 ib and a 6-bit scale.
+// Block offsets (k0/256)*136 and 8 + 16*ib are 8-byte aligned whenever row_a and we are 8-byte aligned; load via uint2 + register PRMT LUT.
 template <> struct MmTile<T_IQ4_XS> {
-    uint32_t hd[2], q[4];
+    uint2 hd, q0, q1;
     int ib;
     bool live, item;
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
@@ -76,10 +100,10 @@ template <> struct MmTile<T_IQ4_XS> {
         ib = (k0 % 256) / 32 + u;
         if (live) {
             const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 136;
-            hd[0] = mq_ld32(b);
-            hd[1] = mq_ld32(b + 4);
-#pragma unroll
-            for (int l = 0; l < 4; ++l) q[l] = mq_ld32(b + 8 + 16 * ib + 4 * l);
+            hd = *reinterpret_cast<const uint2*>(b);
+            const uint8_t* qp = b + 8 + 16 * ib;
+            q0 = *reinterpret_cast<const uint2*>(qp);
+            q1 = *reinterpret_cast<const uint2*>(qp + 8);
         }
     }
     __device__ __forceinline__ void put(int, int, __half* sw) const {
@@ -89,18 +113,20 @@ template <> struct MmTile<T_IQ4_XS> {
             mq_zero32(sw + r * MM_LD + u * 32);
             return;
         }
-        const uint32_t sh = hd[0] >> 16, sl = (hd[1] >> (8 * (ib / 2))) & 0xFF;
+        const uint32_t sh = hd.x >> 16, sl = (hd.y >> (8 * (ib / 2))) & 0xFF;
         const int ls = (int) (((sl >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4));
-        const float d = mq_half(hd[0] & 0xFFFF) * (float) (ls - 32);
+        const float d = mq_half(hd.x & 0xFFFF) * (float) (ls - 32);
+        const uint32_t q[4] = {q0.x, q0.y, q1.x, q1.y};
         float f[32];
 #pragma unroll
-        for (int l = 0; l < 4; ++l)
+        for (int l = 0; l < 4; ++l) {
+            const int2 ls8 = mq_iq4nl_prmt_s8(q[l]);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint32_t byte = (q[l] >> (8 * k)) & 0xFF;
-                f[4 * l + k] = d * (float) kvalues_iq4nl[byte & 0xF];
-                f[16 + 4 * l + k] = d * (float) kvalues_iq4nl[byte >> 4];
+                f[4 * l + k] = d * (float) ((int8_t) ((ls8.x >> (8 * k)) & 0xFF));
+                f[16 + 4 * l + k] = d * (float) ((int8_t) ((ls8.y >> (8 * k)) & 0xFF));
             }
+        }
         mq_put32(sw + r * MM_LD + u * 32, f);
     }
 };

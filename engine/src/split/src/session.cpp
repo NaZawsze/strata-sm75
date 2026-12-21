@@ -29,6 +29,13 @@ constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
+double env_double(const char* name, double def) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const double d = std::strtod(v, &end);
+    return end != v ? d : def;
+}
 }  // namespace
 
 double Dist::prob(int id) const {
@@ -414,14 +421,23 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
+    const bool dyn_cost = env_int("FNX_DRAFT_DYN", 0) != 0;
+    const int probe_mod = env_int("FNX_DRAFT_PROBE", 4);
+    const double DECAY = env_double("FNX_DRAFT_DECAY", 0.97);
+    double round_ms_est = env_double("FNX_DRAFT_ROUND_MS", dyn_cost ? 9.2 : 11.2);
+    const double draft_row_ms = env_double("FNX_DRAFT_ROW_MS", dyn_cost ? 1.85 : 1.3);
+    double draft_call_ms_est = env_double("FNX_DRAFT_CALL_MS", dyn_cost ? 0.85 : 0.65);
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
+    if (dyn_cost) {
+        static const double prior[] = {0.75, 0.58, 0.32, 0.18};
+        for (int j = 0; j < MAXT; ++j) stood[(size_t) j] = j < 4 ? prior[j] : 0.12;
+    }
     auto chain_len = [&](double call_ms) {
         int best = K_;
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
         for (int k = 1; k <= K_; ++k) {   // at least d1: its acceptance stays measured (it pays above ~8% anyway)
             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
-            const double rate = expect / (ROUND_MS + k * DRAFT_ROW_MS + std::max(0, k - 1) * call_ms);
+            const double rate = expect / (round_ms_est + k * draft_row_ms + std::max(0, k - 1) * call_ms);
             if (rate > best_rate) best_rate = rate, best = k;
         }
         return best;
@@ -480,7 +496,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 if (f) std::fclose(f);
             }
         }
-        st.verify_ms += ms_since(tv);
+        const double cur_verify_ms = ms_since(tv);
+        st.verify_ms += cur_verify_ms;
         st.verify_gpu_ms += e_.last_gpu_ms;
         st.launch_ms += e_.last_launch_ms;
         int n = 1;
@@ -551,7 +568,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         const auto tc = std::chrono::steady_clock::now();
         e_.commit(used);
-        st.commit_ms += ms_since(tc);
+        const double cur_commit_ms = ms_since(tc);
+        st.commit_ms += cur_commit_ms;
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
@@ -594,6 +612,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         Dist q1;
         const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        if (dyn_cost) {
+            const int v_drafts = std::max(0, (int) rows.size() - 1);
+            const double base_ms = cur_verify_ms + cur_commit_ms + e_.last_draft_ms - v_drafts * draft_row_ms;
+            if (base_ms > 2.0 && base_ms < 200.0) round_ms_est = 0.85 * round_ms_est + 0.15 * base_ms;
+        }
         if (!speculate) {
             drafts.clear(), qs.clear();
             continue;
@@ -605,16 +628,17 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             qs[0] = std::move(q1);
             continue;
         }
-        // the MTP chain: each draft from the draft layer's own row for the one before
-        // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
-        // chain cost prose ~0.9 ms a round)
-        const int k = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+        const int probe = (probe_mod > 0 && (++mtp_chains % probe_mod == 0)) ? 1 : 0;
+        const int k = !adapt ? K_ : std::min(K_, chain_len(draft_call_ms_est) + probe);
         mtp_round = true;
         drafts = {d1}, qs = {std::move(q1)};
         for (int j = 1; j < k; ++j) {
             if (pen_drafts) pen_seq.push_back(drafts.back());
             Dist q;
             drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
+            if (dyn_cost && e_.last_draft_ms > 0.05 && e_.last_draft_ms < 50.0) {
+                draft_call_ms_est = 0.85 * draft_call_ms_est + 0.15 * e_.last_draft_ms;
+            }
             qs.push_back(std::move(q));
         }
     }
