@@ -2,13 +2,36 @@
 
 > 基于 [Niko1221/Strata](https://github.com/Niko1221/Strata) **`v0.2.31`** · Docker Hub：[`nazawsze/strata-sm75`](https://hub.docker.com/r/nazawsze/strata-sm75) · 二进制发布：[`v0.2.31-sm75`](https://github.com/NaZawsze/strata-sm75/releases/tag/v0.2.31-sm75)
 
-本仓库是针对 **双卡 NVIDIA Turing（`sm_75` 架构）GPU**（已在 `2× Tesla T10 16GB` 实机调优验证，兼容 T4 / RTX 2080 Ti / Quadro RTX 等双卡环境）的 **Qwen4-35B-A3B (`UD-IQ4_XS`)** 推理优化分支，包含：
-1. **`engine/src/split/src/`**：双卡 TP2 `strata-split-2` CUDA 内核级优化（QSA 采样 Top-K 与双卡切分、4×64 合并访存、WMMA `m8n32k16` 注意力、GDN 零溢出 2 CTAs/SM、`T_IQ4_XS` 寄存器 PRMT 解量化、MTP 动态步长校准）；
-2. **`terminal/`**：`0.2.31` 控制面补丁（放开 `sm_75` 走 split 引擎、`FNX_KV` / `FNX_KV_TIGHT` / `FNX_DRAFT_DYN` 透传、只读监控 `/metrics` 免密访问）。
+本仓库是面向 **双卡 NVIDIA Turing（`sm_75` 架构）GPU**（已在 `2× Tesla T10 16GB` 实机调优验证，兼容 T4 / RTX 2080 Ti / Quadro RTX 等双卡环境）打造的 **Qwen4-35B-A3B (`UD-IQ4_XS`)** 高性能推理版本：保留了 Strata `0.2.31` Web 前端与控制面特性，同时融合并深度优化了双卡 `sm_75` `strata-split-2` 推理引擎。
 
 ---
 
-## 一、 分支与版本选择
+## 一、 我们做了什么 & 做了哪些核心优化
+
+### 1. CUDA 内核与推理引擎无损优化（Step 1 – Step 5，`engine/src/split/src/`）
+在保持 `decode` 不低于 `0.2.27`、位级/检索（`ZX-9173`）与视觉识图 100% 正确的前提下，先修复回退了源码残留的未部署 `MTP 256K` 窗口实验以恢复全上下文 MTP，并加入 `FNX_PF_PROF=1` 阶段级剖析，随后逐项实施：
+
+1. **Step 1 — QSA 一次性采样 Top-K 选择（`qsa.cuh`）**：将 `k_idx_select` 4 轮 radix 全量扫描改为采样 Top-K 选择，`376K` 下 `qsa_pick` 从 `33,630 ms` 降至 `10,473 ms`（**-68.9%**）。
+2. **Step 2 / 2b — 双卡分工 QSA 计算 + `yidx` 复用（`qsa.cuh`, `kernels.cu`, `prefill.cu`）**：消除原版两张卡在每个 Attention 层重复算同一份 QSA scores+selection 的 2 倍冗余，改为 GPU0/GPU1 按行对半切分计算后互换结果并复用 `yidx` 缓冲；`qsa_score` 再降 **-49.9%** 且零新增显存。
+3. **Step 3a — `4×64` 合并访存重构 `k_idx_score_tc`（`qsa.cuh`）**：优化 QSA 打分内核访存合并，使 `qsa_score` 较基线累计降幅达 **-72.1%**。
+4. **Step 3b — `k_pf_attn` 精确 `m8n32k16` WMMA（`attn_prompt.cuh`, `kernels.cu`）**：针对 `ATT_QPK=8` 消除原 16-row tile 的 50% 行浪费，共享内存 `AP_SMEM` 由 `42.44 KiB` 降至 `30,176 B` 达成 **2 CTAs/SM**；`att_compute` 耗时下降 **-53.4%**（同步修复 `k8v4` 下隐式精度转换问题）。
+5. **Step 4 — GDN 消除局部栈溢出 + 向量化读写（`gdn_prompt.cuh`, `pf_common.cuh`）**：将 `sm_75` 的 `GCH_CH` 设为 `16` 消除 `344 B` 局部栈溢出并压低 SMEM 实现 **2 CTAs/SM**（`gdn_core` `-33.2%`）；`k_q8s_f16` 改为 `uint2/uint4` 向量化读写（微基准 `1.64x`，位级 `bit_diff=0`）。
+6. **Step 5a — MTP 自适应动态校准（`session.cpp`）**：针对 T10 实测步长重写 EMA 实时校准 `round_ms_est` 与 `draft_call_ms_est`（放宽 `--spec 6` + `FNX_DRAFT_DYN=1` + `FNX_DRAFT_PROBE=16`），`426K` 长上下文 decode 从 `112.4` 升至 **`116.3 tok/s`**（短 decode `175.7 tok/s`）。
+7. **Step 5b — `T_IQ4_XS` 合并加载与寄存器 PRMT 解量化（`moe_mma_iq.cuh`）**：MoE `ffn_gate/up_exps` 改用 `uint2` 合并加载 + 纯寄存器 `__byte_perm` LUT 查表（微基准 **2.29x**，位级 `max_diff=0`），`488K` prefill 突破 **`3,006.3 tok/s`**（对比原 `0.2.27` 提速 **+82.0%**）。
+
+*(此外实测排除了 `FNX_PF_MOE_Q8=1`、定制融合 WMMA GEMM、`m16n8k8`、`HCSPLIT` 等多项负收益或 `sm_80+` 专属方案，确保上线路径零回退。)*
+
+### 2. 控制面补丁、多 Agent 并发调优与 `K8V8` 支持
+* **`0.2.31` 控制面补丁（`terminal/` 5 个 `.py`）**：放开 `sm_75` 自动/强制使用 `strata-split-2`、透传 `FNX_KV` / `FNX_KV_TIGHT` / `FNX_DRAFT_DYN` 等环境变量、放开只读监控页 `/metrics` 与 `/v1/telemetry` 免密直接查看。
+* **多子代理并发与显存防撞优化（`k8v4` `464k3agents`）**：
+  * 从 `--batch 8` 收敛至 **`--batch 4`（1 主代理 + 3 子代理）**，回收 4 条闲置 lane 与多余 CUDA Graph 显存后，将共享 KV 池反哺扩充至 **`475,136`（`464K` 池，实得 `468,480` 位置，`+46,080` tokens）**，加载仍保留 `187 / 1,127 MiB` 安全显存；
+  * 配合客户端设置 `428K`（`438,272`）触发压缩，人为留出约 `4 万` tokens 防撞余量；
+  * 调整 `conversation-cache-mib` 为 `8192`（避免 32 GB 主机把活跃页挤进 Swap），并修正 `STRATA_ADMIT_SHORT_FIRST=32768`（按 token 数优先准入短 prompt 子代理）。
+* **新增 `K8V8`（`384K`，`FNX_KV=int8`）高精度版本**：同一二进制动态切换为 K `int8` + V `int8`，实测短解码 **`201.8 tok/s`**、`32K` prefill **`3,518.0 tok/s`**（`ZX-9173` 通过）、剩余显存 **`257 / 1,197 MiB`**。
+
+---
+
+## 二、 分支与版本选择
 
 | 分支 | KV 格式 | 推荐场景 | 上下文 / 并发 | 对应 Compose 文件 |
 |---|---|---|---|---|
@@ -18,7 +41,7 @@
 
 ---
 
-## 二、 准备模型文件（所有方式通用）
+## 三、 准备模型文件（所有方式通用）
 
 部署目录下需要准备官方或转换好的 `Qwen4-35B-A3B-UD-IQ4_XS` 模型与配套组件，放入 `./models/UD-IQ4_XS/`：
 * `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` & `-00002-of-00002.gguf`
@@ -30,7 +53,7 @@
 
 ---
 
-## 三、 使用方法（三选一）
+## 四、 使用方法（三选一）
 
 ### 方式 1：直接拉取 Docker Hub 成品镜像运行（最省事，适合新部署）
 
@@ -88,8 +111,6 @@ docker compose -f docker-compose.hostmount-464k-3agents.yaml up -d
 
 ### 方式 3：补丁怎么手动集成到已有环境 / 从源码编译
 
-如果你想手动给现有 Strata `0.2.31` 容器或源码打补丁：
-
 1. **5 个 Python 控制面补丁**（与容器内路径一一对应）：
    * `terminal/strata_control/split_engine.py` → `/opt/strata/terminal/strata_control/split_engine.py`
    * `terminal/strata_control/qwen4_family.py` → `/opt/strata/terminal/strata_control/qwen4_family.py`
@@ -116,7 +137,7 @@ docker compose -f docker-compose.hostmount-464k-3agents.yaml up -d
 
 ---
 
-## 四、 启动验证与客户端连接
+## 五、 启动验证与客户端连接
 
 1. **查看服务状态**（首次冷加载权重约 45～55 秒）：
    ```bash
@@ -135,7 +156,7 @@ docker compose -f docker-compose.hostmount-464k-3agents.yaml up -d
 
 ---
 
-## 五、 实测性能总览（`2× Tesla T10 16GB`, `Qwen4-35B-A3B-UD-IQ4_XS`）
+## 六、 实测性能总览（`2× Tesla T10 16GB`, `Qwen4-35B-A3B-UD-IQ4_XS`）
 
 | 版本 / 模式 | 上下文上限 | 并发 | 短 Decode | 32K Prefill | 426K / 488K Prefill | 剩余显存 (GPU0 / GPU1) |
 |---|---|---:|---:|---:|---:|---|

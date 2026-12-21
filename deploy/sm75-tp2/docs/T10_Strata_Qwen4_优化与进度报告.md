@@ -1,7 +1,8 @@
 # 双路 Tesla T10 / Strata Qwen4-35B-A3B 优化与进度报告
 
 **主机**：`<YOUR_SERVER_IP>`（当前开机在线，`strata_qwen4_tp` 已配置开机自启动并健康运行中）  
-**生产服务**：`http://<YOUR_SERVER_IP>:8002` · **更新时间**：2026-12-16
+**生产服务**：`http://<YOUR_SERVER_IP>:8002` · **更新时间**：2026-12-21  
+**开源发布**：GitHub [`NaZawsze/strata-sm75`](https://github.com/NaZawsze/strata-sm75)（`main` / `k8v4` / `k8v8` 分支，Release `v0.2.31-sm75`）· Docker Hub `nazawsze/strata-sm75`
 
 > 注：同目录 `T10_DFlash2_交接状态报告.md` 与 `T10_DFlash2_问题与处置记录.md` 为 2026-10 早期 `llama.cpp v0.6.0 / Qwen3.8-27B` 阶段记录；当前已全面迁移至 **Strata `0.2.31` 前端 + 自研双卡 `sm75` TP2 split 优化引擎（`K8V4` 500K + MTP + GPU Q8 视觉）** 运行 `Qwen4-35B-A3B-UD-IQ4_XS`。
 
@@ -128,3 +129,25 @@
 docker compose -f /data/t10llm/apps/strata-tp/compose-0.2.31/docker-compose.k8v4-500k.yaml down
 docker compose -f /data/t10llm/apps/strata-tp/compose/docker-compose.yaml up -d
 ```
+
+---
+
+## 六、 后续多 Agent 并发、K8V8 适配与开源打包（2026-12-17 ~ 12-21）
+
+1. **多子代理并发重构（`K8V4 464K + 3 Agents`）**
+   - 对比压测：`--batch 8`（`438,272` 上下文）实测 `1/2/4/6/8/10` 路短并发端到端总吞吐从 `118.3` 升至 `177.8 tok/s`（8 路纯并行阶段峰值约 `~300.8 tok/s`），但 7 条额外 lane 状态页占用近 `70K` 位置使实际 KV 池仅余 `422,400` tokens；当多个重上下文并发时触发频繁 `K/V pool short` 换页与 `1.44 GiB` Swap。
+   - **针对性优化**：
+     - 服务端缩减至 **`--batch 4`**（匹配 **1 主代理 + 3 子代理**），释放 4 条闲置 lane 与 `batch 5..8` CUDA Graph 显存后，将服务端共享 KV 池反哺扩充到 **`475,136`（`464K`，实得 `468,480` 可用 KV 位置，净增 `+46,080` tokens）**，加载剩余显存 **`187 / 1,127 MiB`**；
+     - 客户端（Mac/Windows OpenCode、Mac ZCode）统一保留 `438,272`（`428K`）自动压缩上限、模型 ID 统一命名为 **`qwen4-35b-a3b-ud-iq4_xs_464k3agents`**，人为留出约 `4 万` tokens 防撞余量，并在 OpenCode 全局 `AGENTS.md` 限定单批最多 `3` 个子代理；
+     - 将 `--conversation-cache-mib` 调优为 `8192`（配主机 `/data/swapfile` `16 GiB`, `vm.swappiness=10`）抑制 Swap 抖动；
+     - 修复 `STRATA_ADMIT_SHORT_FIRST` 从无效的 `"1"` 改为 `"32768"`（配 `STRATA_ADMIT_MAX_WAIT_S=25`），使短 Prompt 子代理可优先于重上下文队列入场。
+   - 实测效果：3 路重上下文（`62.2K + 98.9K + 102.1K`）同时跑出 `46.4 / 44.8 / 65.2 tok/s`（总 `199.5 tok/s`），0 次 `K/V pool short` 驱逐/拒绝。
+
+2. **新增 `K8V8`（`FNX_KV=int8`，`384K`）高精度版本**
+   - 同一自研 `strata-split-2-sm75-k8v4-opt` 二进制同时支持 `FNX_KV=int8`（K `int8` + V `int8`）与 `FNX_KV=k8v4`；新增 `strata-qwen4-k8v8-384k-0.2.31.json` 与 `docker-compose.k8v8-384k.yaml`（`393,216` 上下文）。
+   - `8003` 隔离实测：`loaded in 47.7 s`，`K/V pool (int8) 393,600 positions free`，剩余显存 **`257 / 1,197 MiB`**；短解码 **`201.8 tok/s`**（流式 `203.2 tok/s`），`26,452` tokens prefill **`3,518.0 tok/s`** 并精确命中 `ZX-9173`。
+
+3. **GitHub 开源与 Docker Hub 镜像打包发布**
+   - GitHub：`https://github.com/NaZawsze/strata-sm75`（基于 `v0.2.31`，拆分为 `main` / `k8v4` / `k8v8` 分支；每个分支均提供 **成品镜像 Compose** 与 **基于官方 `0.2.31-cuda13` 的宿主机 `-v` 挂载 Compose**）；
+   - Release：`v0.2.31-sm75` 提供 `62 MB` 预编译 `strata-split-2-sm75` 下载（`sha256: dfa6165d...`）；
+   - Docker Hub：`nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v4`（及 `:latest`）与 `nazawsze/strata-sm75:0.2.31-cuda13-sm75-k8v8`。
