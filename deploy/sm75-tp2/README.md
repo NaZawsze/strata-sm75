@@ -50,3 +50,28 @@ ninja -j 12 -C build strata-split-2
 ```
 
 详细优化过程、剖析数据与回滚记录见 [docs/T10_Strata_Qwen4_优化与进度报告.md](./docs/T10_Strata_Qwen4_优化与进度报告.md)。
+
+## 快速启动（二选一：免拉新镜像 `-v` 挂载 / 直接拉 Docker Hub 镜像）
+
+### 方式 1：已有官方 `0.2.31-cuda13` 镜像时（只需下载 62 MB 二进制 + 宿主机 `-v` 挂载，免重下 6.7 GB）
+
+```bash
+# 1) 下载 62 MB 自研优化二进制（一次即可）
+curl -L -o bin/strata-split-2-sm75 \
+  https://github.com/NaZawsze/strata-sm75/releases/download/v0.2.31-sm75/strata-split-2-sm75
+chmod +x bin/strata-split-2-sm75
+
+# 2) k8v4 分支：512K 单路 或 464K+3Agent 并发二选一
+docker compose -f docker-compose.hostmount-512k.yaml up -d
+# 或：
+docker compose -f docker-compose.hostmount-464k-3agents.yaml up -d
+
+# 3) k8v8 分支（384K）：
+docker compose -f docker-compose.hostmount.yaml up -d
+```
+
+### 方式 2：全新机器直接拉取 Docker Hub 成品镜像（已内置二进制与 5 个补丁）
+
+* **`k8v4` 分支**：`docker compose up -d`（512K）或 `docker compose -f docker-compose.464k-3agents.yaml up -d`（464K + 3 Agent）
+* **`k8v8` 分支**：`docker compose up -d`（384K，`FNX_KV=int8`）
+* 默认 API Key：`sk-strata-t10-secret`（端口 `8002`）
